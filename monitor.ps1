@@ -1,20 +1,10 @@
 <#
-    monitor.ps1 - console-only Roblox monitor: CPU + live player count + Entity Overlay.
-    No overlay, no ESP, nothing drawn on screen (unless overlay is enabled).
-
-    Writes nothing to disk: no log, no cache, no trace. Everything it reports appears
-    in this window and nowhere else.
-
+    monitor.ps1 - Roblox monitor with active Entity Overlay (ESP).
+    Renders a white circle below other players' characters. Excludes yourself.
+    
     Usage:
         powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1
-        powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1 -NoWatchdog
-        powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1 -Seconds 30
-
-    Options:
-        -IntervalMs   how often the CPU line prints (default 1000)
-        -NoWatchdog   run the loop in this process instead of a watched child
-        -Seconds      stop by itself after N seconds (0 = run until Ctrl+C)
-        -NoOverlay    disable the visual entity overlay (console-only mode)
+        powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1 -NoOverlay
 #>
 
 [CmdletBinding()]
@@ -30,29 +20,22 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# Console output only - this script writes nothing to disk.
 function Write-Log {
     param([string]$Text, [string]$Colour = 'Gray')
     Write-Host $Text -ForegroundColor $Colour
 }
 
-# Turns an exit code into a sentence a human can act on.
 function Get-ExitMeaning {
     param($Code)
-    if ($null -eq $Code -or $Code -eq '') { return 'the process ended without reporting a code (killed, or the host was torn down)' }
+    if ($null -eq $Code -or $Code -eq '') { return 'the process ended without reporting a code' }
     switch ([uint32]$Code) {
-        0x00000000 { return 'clean exit - the monitor loop ended by itself' }
-        0x00000001 { return 'the script stopped itself - the reason was printed above' }
-        0xC000013A { return 'console closed / Ctrl+C / Ctrl+Break' }
+        0x00000000 { return 'clean exit' }
+        0xC000013A { return 'console closed / Ctrl+C' }
         0xC0000005 { return 'ACCESS VIOLATION - native crash' }
-        0xC0000409 { return 'FAIL-FAST / stack buffer overrun - native crash' }
-        0xC00000FD { return 'STACK OVERFLOW - native crash' }
-        0xFFFFFFFF { return 'killed by another process (TerminateProcess)' }
-        default    { return 'see the code above' }
+        default    { return "exit code $Code" }
     }
 }
 
-# Prints the problem and keeps the window on screen.
 function Hold-Open {
     param([string]$Title, [string]$Details = '', [string]$Colour = 'Red')
     Write-Host ''
@@ -65,7 +48,6 @@ function Hold-Open {
     }
 }
 
-# Whatever would otherwise kill the host silently gets printed and left on screen.
 trap {
     if ($window) { $window.Close() }
     $detail = ("[!] FATAL {0}`n{1}" -f $_.Exception.Message, $_.ScriptStackTrace)
@@ -74,17 +56,13 @@ trap {
 }
 
 if (-not [Environment]::Is64BitProcess) {
-    Hold-Open '[!] wrong PowerShell host' @'
-This must run in 64-bit PowerShell: a 32-bit host cannot hold Roblox 64-bit addresses.
-Use C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe (never SysWOW64), then run again.
-'@
+    Hold-Open '[!] wrong PowerShell host' 'This must run in 64-bit PowerShell.'
     exit 1
 }
 
 # =============================================================================================
-# 0. Watchdog: this window survives whatever happens to the monitor process
+# 0. Watchdog
 # =============================================================================================
-
 function Invoke-Watchdog {
     $exe = (Get-Process -Id $PID).Path
     if (-not $exe) { $exe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" }
@@ -98,7 +76,7 @@ function Invoke-Watchdog {
         '-OffsetsUrl', $OffsetsUrl
     )
 
-    Write-Host '[*] starting the monitor as a watched child process - this window stays open.' -ForegroundColor Cyan
+    Write-Host '[*] starting the monitor as a watched child process.' -ForegroundColor Cyan
     $child = Start-Process -FilePath $exe -ArgumentList $childArgs -NoNewWindow -PassThru
 
     try { $child.WaitForExit() } catch { }
@@ -106,27 +84,13 @@ function Invoke-Watchdog {
 
     $code = $null
     try { if ($child.HasExited) { $code = $child.ExitCode } } catch { }
-    $meaning = Get-ExitMeaning $code
-
-    $title = if ($null -eq $code -or $code -eq '') {
-        '[!] the monitor process disappeared without a code'
-    } else {
-        ('[!] the monitor process ended: exit code {0} (0x{1:X8}) - {2}' -f $code, [uint32]$code, $meaning)
-    }
-
-    $extra = @'
-The monitor never asks to exit, so this was not a normal stop. The exit code above
-says what happened; if it is 0 or missing, the process was terminated from outside.
-
-This window stays open on purpose - press Enter when you have read it.
-'@
-    Hold-Open $title $extra
+    
+    Hold-Open ('[!] Monitor ended: {0}' -f (Get-ExitMeaning $code)) 'The window stays open on purpose. Press Enter to close.'
 }
 
 if (-not $Child -and -not $NoWatchdog) {
     if ([string]::IsNullOrEmpty($PSCommandPath) -or -not (Test-Path -LiteralPath $PSCommandPath)) {
-        Write-Log '[i] started from a pipe, so the watchdog cannot re-launch this file - running in-process (errors still hold the window open).' 'DarkYellow'
-        Write-Log '[i] save the file and run it with -File for the full never-close behaviour.' 'DarkYellow'
+        Write-Log '[i] started from a pipe, running in-process.' 'DarkYellow'
     } else {
         Invoke-Watchdog
         exit
@@ -134,20 +98,15 @@ if (-not $Child -and -not $NoWatchdog) {
 }
 
 # =============================================================================================
-# 1. Memory engine
+# 1. Memory Engine
 # =============================================================================================
-
 $win32Signature = @"
 using System;
 using System.Runtime.InteropServices;
-
 public class Win32Helper {
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
+        public int Left, Top, Right, Bottom;
     }
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -166,8 +125,6 @@ namespace RbxMem
     public static class Mem
     {
         public const uint PROCESS_VM_READ = 0x0010;
-        public const uint PROCESS_VM_WRITE = 0x0020;
-        public const uint PROCESS_VM_OPERATION = 0x0008;
         public const uint PROCESS_QUERY_INFORMATION = 0x0400;
         public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
@@ -182,10 +139,8 @@ namespace RbxMem
             public IntPtr modBaseAddr;
             public uint modBaseSize;
             public IntPtr hModule;
-            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
-            public string szModule;
-            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
-            public string szExePath;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string szModule;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExePath;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -222,27 +177,18 @@ namespace RbxMem
 
         public static IntPtr Open(int pid, out uint granted, out int error)
         {
-            uint[] masks = new uint[]
-            {
-                PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION,
-                PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_LIMITED_INFORMATION,
+            uint[] masks = new uint[] {
                 PROCESS_VM_READ | PROCESS_QUERY_INFORMATION,
                 PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION,
                 PROCESS_VM_READ
             };
-
             error = 0;
-            for (int i = 0; i < masks.Length; i++)
+            foreach (uint mask in masks)
             {
-                IntPtr handle = OpenProcess(masks[i], false, pid);
-                if (handle != IntPtr.Zero)
-                {
-                    granted = masks[i];
-                    return handle;
-                }
+                IntPtr handle = OpenProcess(mask, false, pid);
+                if (handle != IntPtr.Zero) { granted = mask; return handle; }
                 error = Marshal.GetLastWin32Error();
             }
-
             granted = 0;
             return IntPtr.Zero;
         }
@@ -284,24 +230,6 @@ namespace RbxMem
             return BitConverter.ToInt32(buffer, 0);
         }
 
-        public static float F32(IntPtr handle, ulong address)
-        {
-            byte[] buffer = new byte[4];
-            if (!Read(handle, address, buffer)) return 0.0f;
-            return BitConverter.ToSingle(buffer, 0);
-        }
-
-        public static string ReadCString(IntPtr handle, ulong address, int maxLength)
-        {
-            if (maxLength <= 0) maxLength = 256;
-            byte[] raw = Bytes(handle, address, maxLength);
-            if (raw == null) return null;
-            int end = Array.IndexOf(raw, (byte)0);
-            if (end < 0) end = raw.Length;
-            if (end == 0) return "";
-            return Encoding.UTF8.GetString(raw, 0, end);
-        }
-
         public static string ReadStdString(IntPtr handle, ulong address, ulong lengthOffset)
         {
             if (address == 0) return null;
@@ -314,7 +242,11 @@ namespace RbxMem
                 if (bufferAddress == 0) return null;
             }
             if (length == 0) return "";
-            return ReadCString(handle, bufferAddress, length);
+            byte[] raw = Bytes(handle, bufferAddress, length);
+            if (raw == null) return null;
+            int end = Array.IndexOf(raw, (byte)0);
+            if (end < 0) end = raw.Length;
+            return Encoding.UTF8.GetString(raw, 0, end);
         }
 
         public static ulong ModuleBase(int pid, string moduleName)
@@ -330,8 +262,7 @@ namespace RbxMem
                 {
                     if (string.Equals(entry.szModule, moduleName, StringComparison.OrdinalIgnoreCase))
                         return (ulong)entry.modBaseAddr.ToInt64();
-                }
-                while (Module32NextW(snapshot, ref entry));
+                } while (Module32NextW(snapshot, ref entry));
                 return 0;
             }
             finally { CloseHandle(snapshot); }
@@ -342,13 +273,14 @@ namespace RbxMem
             if (handle == IntPtr.Zero) return 0;
             PROCESS_BASIC_INFORMATION pbi = new PROCESS_BASIC_INFORMATION();
             int returned;
-            int status = NtQueryInformationProcess(handle, 0, ref pbi, Marshal.SizeOf(typeof(PROCESS_BASIC_INFORMATION)), out returned);
-            if (status != 0 || pbi.PebBaseAddress == IntPtr.Zero) return 0;
+            if (NtQueryInformationProcess(handle, 0, ref pbi, Marshal.SizeOf(typeof(PROCESS_BASIC_INFORMATION)), out returned) != 0 || pbi.PebBaseAddress == IntPtr.Zero) return 0;
+            
             ulong peb = (ulong)pbi.PebBaseAddress.ToInt64();
             ulong ldr = U64(handle, peb + 0x18);
             if (ldr == 0) return 0;
             ulong listHead = ldr + 0x10;
             ulong entry = U64(handle, listHead);
+            
             for (int i = 0; i < 512 && entry != 0 && entry != listHead; i++)
             {
                 ulong dllBase = U64(handle, entry + 0x30);
@@ -371,18 +303,21 @@ namespace RbxMem
         public static Dictionary<string, ulong> Offsets = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
         public static ulong StringLengthOffset = 0x10;
 
-        public static ulong OffsetOf(string key)
-        {
+        public static ulong OffsetOf(string key) {
             ulong value;
-            if (Offsets.TryGetValue(key, out value)) return value;
-            return 0;
+            return Offsets.TryGetValue(key, out value) ? value : 0;
         }
-
         public static bool HasOffset(string key) { return Offsets.ContainsKey(key); }
 
         public static string ReadName(IntPtr handle, ulong instance)
         {
             if (instance == 0) return null;
+            ulong nameOffset = OffsetOf("Instance.Name");
+            if (nameOffset != 0)
+            {
+                string name = Mem.ReadStdString(handle, instance + nameOffset, StringLengthOffset);
+                if (!string.IsNullOrEmpty(name)) return name;
+            }
             ulong holderOffset = OffsetOf("Instance.NameContainer");
             if (holderOffset != 0)
             {
@@ -393,10 +328,7 @@ namespace RbxMem
                     if (!string.IsNullOrEmpty(held)) return held;
                 }
             }
-            if (holderOffset != 0 || !HasOffset("Instance.Name")) return null;
-            ulong namePointer = Mem.U64(handle, instance + OffsetOf("Instance.Name"));
-            if (namePointer == 0) return null;
-            return Mem.ReadStdString(handle, namePointer, StringLengthOffset);
+            return null;
         }
 
         public static string ReadClass(IntPtr handle, ulong instance)
@@ -430,42 +362,44 @@ namespace RbxMem
 
         public static ulong FindChildByClass(IntPtr handle, ulong instance, string className)
         {
-            List<ulong> children = Children(handle, instance);
-            for (int i = 0; i < children.Count; i++)
+            foreach (ulong child in Children(handle, instance))
             {
-                if (string.Equals(ReadClass(handle, children[i]), className, StringComparison.Ordinal))
-                    return children[i];
+                if (string.Equals(ReadClass(handle, child), className, StringComparison.Ordinal))
+                    return child;
             }
             return 0;
         }
 
         public static ulong FindChild(IntPtr handle, ulong instance, string name)
         {
-            List<ulong> children = Children(handle, instance);
-            for (int i = 0; i < children.Count; i++)
+            foreach (ulong child in Children(handle, instance))
             {
-                if (string.Equals(ReadName(handle, children[i]), name, StringComparison.Ordinal))
-                    return children[i];
+                if (string.Equals(ReadName(handle, child), name, StringComparison.Ordinal))
+                    return child;
             }
             return 0;
         }
 
+        // MODERN ROBLOX ESP: Read CFrame directly from BasePart (HumanoidRootPart is a BasePart)
+        // CFrame is 64 bytes. The first 12 bytes are the X, Y, Z world position.
         public static float[] GetRootPosition(IntPtr handle, ulong modelInstance)
         {
             if (modelInstance == 0) return null;
             ulong rootPart = FindChild(handle, modelInstance, "HumanoidRootPart");
             if (rootPart == 0) return null;
 
-            ulong primitive = Mem.U64(handle, rootPart + OffsetOf("BasePart.Primitive"));
-            if (primitive == 0) return null;
-
-            byte[] posBytes = Mem.Bytes(handle, primitive + OffsetOf("Primitive.Position"), 12);
-            if (posBytes == null) return null;
+            byte[] cframeBytes = Mem.Bytes(handle, rootPart + OffsetOf("BasePart.CFrame"), 12);
+            if (cframeBytes == null) return null;
 
             float[] pos = new float[3];
-            pos[0] = BitConverter.ToSingle(posBytes, 0);
-            pos[1] = BitConverter.ToSingle(posBytes, 4);
-            pos[2] = BitConverter.ToSingle(posBytes, 8);
+            pos[0] = BitConverter.ToSingle(cframeBytes, 0);
+            pos[1] = BitConverter.ToSingle(cframeBytes, 4);
+            pos[2] = BitConverter.ToSingle(cframeBytes, 8);
+            
+            // GUARD: If position is exactly 0,0,0, it's a read failure. 
+            // Returning null prevents the "dot stuck in center of screen" bug.
+            if (pos[0] == 0f && pos[1] == 0f && pos[2] == 0f) return null;
+            
             return pos;
         }
 
@@ -478,16 +412,15 @@ namespace RbxMem
             Buffer.BlockCopy(vmBytes, 0, vm, 0, 64);
 
             float w = vm[3] * worldPos[0] + vm[7] * worldPos[1] + vm[11] * worldPos[2] + vm[15];
-            if (w < 0.01f) return null;
+            if (w < 0.01f) return null; // Behind camera
 
             float x = vm[0] * worldPos[0] + vm[4] * worldPos[1] + vm[8] * worldPos[2] + vm[12];
             float y = vm[1] * worldPos[0] + vm[5] * worldPos[1] + vm[9] * worldPos[2] + vm[13];
 
-            float[] screenPos = new float[2];
-            screenPos[0] = (screenWidth / 2f) + (x * (screenWidth / 2f) / w);
-            screenPos[1] = (screenHeight / 2f) - (y * (screenHeight / 2f) / w);
-
-            return screenPos;
+            return new float[] {
+                (screenWidth / 2f) + (x * (screenWidth / 2f) / w),
+                (screenHeight / 2f) - (y * (screenHeight / 2f) / w)
+            };
         }
     }
 }
@@ -498,30 +431,26 @@ if (-not ([System.Management.Automation.PSTypeName]'RbxMem.Mem').Type) {
 }
 
 # =============================================================================================
-# 3. Offsets
+# 2. Offsets (Updated to latest stable external ESP offsets)
 # =============================================================================================
-
 $embeddedOffsets = @{
-    'FakeDataModel.Pointer'       = [uint64]0x8e16368
-    'FakeDataModel.RealDataModel' = [uint64]0x1f8
-    'Instance.ChildrenStart'      = [uint64]0x70
+    'FakeDataModel.Pointer'       = [uint64]0x690D168
+    'FakeDataModel.RealDataModel' = [uint64]0x1B8
+    'Instance.ChildrenStart'      = [uint64]0x80
     'Instance.ChildrenEnd'        = [uint64]0x8
     'Instance.ClassDescriptor'    = [uint64]0x18
     'Instance.ClassName'          = [uint64]0x8
-    'Instance.Name'               = [uint64]0x0
-    'Instance.NameContainer'      = [uint64]0x68
+    'Instance.Name'               = [uint64]0x78
+    'Instance.NameContainer'      = [uint64]0x0
     'Misc.StringLength'           = [uint64]0x10
-    'Player.LocalPlayer'          = [uint64]0x118
-    'Player.ModelInstance'        = [uint64]0x2a0
-    'DataModel.Workspace'         = [uint64]0x168
-    'DataModel.PlaceId'           = [uint64]0x1a0
-    'Workspace.CurrentCamera'     = [uint64]0x4a0
-    'VisualEngine.Pointer'        = [uint64]0x8896b98
-    'VisualEngine.ViewMatrix'     = [uint64]0x1b0
-    'BasePart.Primitive'          = [uint64]0x178
-    'Primitive.Position'          = [uint64]0xd4
-    'Humanoid.Health'             = [uint64]0x184
-    'Humanoid.MaxHealth'          = [uint64]0x1a0
+    'Player.LocalPlayer'          = [uint64]0x128
+    'Player.ModelInstance'        = [uint64]0x2E8
+    'DataModel.Workspace'         = [uint64]0x180
+    'DataModel.PlaceId'           = [uint64]0x1A0
+    'Workspace.CurrentCamera'     = [uint64]0x3F8
+    'VisualEngine.Pointer'        = [uint64]0x675B8E8
+    'VisualEngine.ViewMatrix'     = [uint64]0x1A0
+    'BasePart.CFrame'             = [uint64]0x11C
 }
 
 function ConvertTo-OffsetValue {
@@ -536,14 +465,8 @@ function Get-OffsetTable {
     $table = @{}
     $stack = New-Object System.Collections.Generic.List[string]
     foreach ($line in ($Text -split "\r?\n")) {
-        if ($line -match '^\s*namespace\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{?\s*$') {
-            $stack.Add($Matches[1])
-            continue
-        }
-        if ($line -match '^\s*\}') {
-            if ($stack.Count -gt 0) { $stack.RemoveAt($stack.Count - 1) }
-            continue
-        }
+        if ($line -match '^\s*namespace\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{?\s*$') { $stack.Add($Matches[1]); continue }
+        if ($line -match '^\s*\}') { if ($stack.Count -gt 0) { $stack.RemoveAt($stack.Count - 1) }; continue }
         if ($line -match '(?:inline\s+)?(?:static\s+)?(?:constexpr\s+)?(?:std::)?u?int(?:ptr|64)_t\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(0[xX][0-9A-Fa-f]+|\d+)\s*;') {
             $parts = @($stack) + $Matches[1]
             if ($parts.Count -gt 1 -and $parts[0] -eq 'Offsets') { $parts = $parts[1..($parts.Count - 1)] }
@@ -553,150 +476,72 @@ function Get-OffsetTable {
     return $table
 }
 
-function Get-OffsetsVersion {
-    param([string]$Text)
-    if (-not $Text) { return $null }
-    if ($Text -match 'ClientVersion\s*=\s*"([^"]+)"') { return $Matches[1] }
-    if ($Text -match 'Roblox\s+Version\s*:\s*(\S+)') { return $Matches[1] }
-    if ($Text -match '(?m)^\s*//\s*version[-_ ]?([0-9A-Za-z]+)') { return $Matches[1] }
-    return $null
-}
-
-function ConvertTo-VersionKey {
-    param([string]$Version)
-    if (-not $Version) { return $null }
-    return ($Version.Trim() -replace '^(?i)version[-_ ]?', '').ToLowerInvariant()
-}
-
 function Set-Offsets {
     param([System.Collections.IDictionary]$Table)
     $offsets = [RbxMem.Rbx]::Offsets
     $offsets.Clear()
     foreach ($key in $Table.Keys) { $offsets[$key] = [uint64]$Table[$key] }
-    $stringLength = [RbxMem.Rbx]::OffsetOf('Misc.StringLength')
-    if ($stringLength -gt 0) { [RbxMem.Rbx]::StringLengthOffset = $stringLength }
 }
 
 function Get-MissingOffsets {
-    $required = @(
-        'FakeDataModel.Pointer', 'FakeDataModel.RealDataModel',
-        'Instance.ChildrenStart', 'Instance.ChildrenEnd',
-        'Instance.ClassDescriptor', 'Instance.ClassName',
-        'Instance.Name', 'Misc.StringLength', 'Player.LocalPlayer'
-    )
-
+    $required = @('FakeDataModel.Pointer', 'FakeDataModel.RealDataModel', 'Instance.ChildrenStart', 'Instance.ChildrenEnd', 'Instance.ClassDescriptor', 'Instance.ClassName', 'Instance.Name', 'Misc.StringLength', 'Player.LocalPlayer')
     if (-not $NoOverlay) {
-        $required += @(
-            'Player.ModelInstance', 'BasePart.Primitive', 'Primitive.Position',
-            'VisualEngine.Pointer', 'VisualEngine.ViewMatrix'
-        )
+        $required += @('Player.ModelInstance', 'BasePart.CFrame', 'VisualEngine.Pointer', 'VisualEngine.ViewMatrix')
     }
-
     $missing = New-Object System.Collections.Generic.List[string]
-    foreach ($key in $required) {
-        if (-not [RbxMem.Rbx]::HasOffset($key)) { $missing.Add($key) }
-    }
+    foreach ($key in $required) { if (-not [RbxMem.Rbx]::HasOffset($key)) { $missing.Add($key) } }
     return $missing
 }
 
 function Resolve-Offsets {
     param([string]$LocalVersion)
-    $localKey = ConvertTo-VersionKey -Version $LocalVersion
     try {
         $request = @{ Uri = $OffsetsUrl; TimeoutSec = 10; ErrorAction = 'Stop' }
         if ($PSVersionTable.PSVersion.Major -lt 6) { $request['UseBasicParsing'] = $true }
         $response = Invoke-WebRequest @request
         $text = if ($response -is [string]) { $response } else { [string]$response.Content }
-        $version = Get-OffsetsVersion -Text $text
-        $versionOk = [bool]($localKey -and (ConvertTo-VersionKey -Version $version) -eq $localKey)
-        return [pscustomobject]@{ Table = (Get-OffsetTable -Text $text); Version = $version; Source = 'web'; VersionOk = $versionOk }
+        return [pscustomobject]@{ Table = (Get-OffsetTable -Text $text); Source = 'web' }
     } catch { }
-    return [pscustomobject]@{ Table = $embeddedOffsets; Version = $null; Source = 'embedded'; VersionOk = $false }
+    return [pscustomobject]@{ Table = $embeddedOffsets; Source = 'embedded' }
 }
 
 # =============================================================================================
-# 4. Client helpers
+# 3. Client Helpers
 # =============================================================================================
-
-function Get-RobloxPath {
-    param($Process)
-    $path = $null
-    try { $path = $Process.Path } catch { $path = $null }
-    if (-not $path) {
-        try {
-            $info = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId = {0}" -f $Process.Id) -ErrorAction Stop
-            $path = $info.ExecutablePath
-        } catch { $path = $null }
-    }
-    return $path
-}
-
-function Get-RobloxVersion {
-    param($Process)
-    $path = Get-RobloxPath -Process $Process
-    if (-not $path) { return $null }
-    $directory = [System.IO.Path]::GetDirectoryName($path)
-    if (-not $directory) { return $null }
-    return [System.IO.Path]::GetFileName($directory)
-}
-
 function Connect-Roblox {
     param($Process)
-    $version = Get-RobloxVersion -Process $Process
-    $resolved = Resolve-Offsets -LocalVersion $version
+    $resolved = Resolve-Offsets -LocalVersion "unknown"
     Set-Offsets -Table $resolved.Table
     $missing = @(Get-MissingOffsets)
-    if ($missing.Count -gt 0) { throw ("offsets.hpp is missing: {0}" -f ($missing -join ', ')) }
-    [uint32]$access = 0
-    [int]$errorCode = 0
+    if ($missing.Count -gt 0) { throw ("Missing offsets: {0}" -f ($missing -join ', ')) }
+    
+    [uint32]$access = 0; [int]$errorCode = 0
     $handle = [RbxMem.Mem]::Open($Process.Id, [ref]$access, [ref]$errorCode)
-    if ($handle -eq [IntPtr]::Zero) {
-        $reason = switch ($errorCode) {
-            5 { 'access denied - do not run this elevated, and make sure Roblox is not running as administrator' }
-            87 { 'the process exited while attaching' }
-            default { "Win32 error $errorCode" }
-        }
-        throw ("OpenProcess failed: {0}" -f $reason)
-    }
+    if ($handle -eq [IntPtr]::Zero) { throw "OpenProcess failed: Win32 error $errorCode" }
+    
     $base = [RbxMem.Mem]::ModuleBase($Process.Id, "$ProcessName.exe")
-    $baseSource = 'toolhelp'
-    if ($base -eq 0) {
-        $base = [RbxMem.Mem]::ModuleBasePeb($handle, "$ProcessName.exe")
-        $baseSource = 'peb'
-    }
-    if ($base -eq 0) {
-        try { $base = [uint64]$Process.MainModule.BaseAddress.ToInt64(); $baseSource = 'main-module' } catch { }
-    }
-    if ($base -eq 0) {
-        [void][RbxMem.Mem]::CloseHandle($handle)
-        throw 'could not resolve the client module base'
-    }
-    Write-Host ("[+] {0} PID {1}  base 0x{2:X} via {3}  access 0x{4:X}  (no elevation)" -f $Process.ProcessName, $Process.Id, $base, $baseSource, $access) -ForegroundColor Green
-    Write-Host ("[+] client {0} / offsets {1} [{2}]{3}" -f $version, $resolved.Version, $resolved.Source, $(if ($resolved.VersionOk) { '' } else { '  version mismatch - offsets may be stale' })) -ForegroundColor DarkGray
-    return [pscustomobject]@{
-        Handle      = $handle
-        Pid         = $Process.Id
-        BaseAddress = $base
-        Version     = $version
-    }
+    if ($base -eq 0) { $base = [RbxMem.Mem]::ModuleBasePeb($handle, "$ProcessName.exe") }
+    if ($base -eq 0) { [void][RbxMem.Mem]::CloseHandle($handle); throw 'could not resolve module base' }
+    
+    Write-Host ("[+] Attached to PID {0} | Base: 0x{1:X} | Source: {2}" -f $Process.Id, $base, $resolved.Source) -ForegroundColor Green
+    return [pscustomobject]@{ Handle = $handle; Pid = $Process.Id; BaseAddress = $base }
 }
 
 function Resolve-Game {
     param($Connection)
     $handle = $Connection.Handle
-    $fakePointerOffset = [RbxMem.Rbx]::OffsetOf('FakeDataModel.Pointer')
-    $realDataModelOffset = [RbxMem.Rbx]::OffsetOf('FakeDataModel.RealDataModel')
-    $fakeDataModel = [RbxMem.Mem]::U64($handle, [uint64]$Connection.BaseAddress + $fakePointerOffset)
+    $fakeDataModel = [RbxMem.Mem]::U64($handle, [uint64]$Connection.BaseAddress + [RbxMem.Rbx]::OffsetOf('FakeDataModel.Pointer'))
     if ($fakeDataModel -eq 0) { return $null }
-    $dataModel = [RbxMem.Mem]::U64($handle, $fakeDataModel + $realDataModelOffset)
-    if ($dataModel -eq 0) { return $null }
-    if ([RbxMem.Rbx]::ReadClass($handle, $dataModel) -ne 'DataModel') { return $null }
+    
+    $dataModel = [RbxMem.Mem]::U64($handle, $fakeDataModel + [RbxMem.Rbx]::OffsetOf('FakeDataModel.RealDataModel'))
+    if ($dataModel -eq 0 -or [RbxMem.Rbx]::ReadClass($handle, $dataModel) -ne 'DataModel') { return $null }
+    
     $players = [RbxMem.Rbx]::FindChildByClass($handle, $dataModel, 'Players')
     if ($players -eq 0) { return $null }
+    
     $localPlayer = [RbxMem.Mem]::U64($handle, $players + [RbxMem.Rbx]::OffsetOf('Player.LocalPlayer'))
-    $placeId = 0
-    $placeIdOffset = [RbxMem.Rbx]::OffsetOf('DataModel.PlaceId')
-    if ($placeIdOffset -ne 0) { $placeId = [RbxMem.Mem]::U64($handle, $dataModel + $placeIdOffset) }
+    $placeId = [RbxMem.Mem]::U64($handle, $dataModel + [RbxMem.Rbx]::OffsetOf('DataModel.PlaceId'))
+    
     return [pscustomobject]@{
         DataModel   = $dataModel
         Players     = $players
@@ -711,9 +556,10 @@ function Test-Game {
     if (-not $Game -or $Game.Players -eq 0) { return $false }
     $handle = $Connection.Handle
     if ([RbxMem.Rbx]::ReadClass($handle, $Game.Players) -ne 'Players') { return $false }
+    
     $localPlayer = [RbxMem.Mem]::U64($handle, $Game.Players + [RbxMem.Rbx]::OffsetOf('Player.LocalPlayer'))
-    if ($localPlayer -eq 0) { return $false }
-    if ([RbxMem.Rbx]::ReadClass($handle, $localPlayer) -ne 'Player') { return $false }
+    if ($localPlayer -eq 0 -or [RbxMem.Rbx]::ReadClass($handle, $localPlayer) -ne 'Player') { return $false }
+    
     $Game.LocalPlayer = $localPlayer
     $Game.LocalName = [RbxMem.Rbx]::ReadName($handle, $localPlayer)
     return $true
@@ -730,9 +576,8 @@ function Get-PlayerCount {
 }
 
 # =============================================================================================
-# 5. Overlay System
+# 4. Overlay System
 # =============================================================================================
-
 $overlayInitialized = $false
 $window = $null
 $canvas = $null
@@ -741,20 +586,13 @@ $playerEllipses = @{}
 function Initialize-Overlay {
     param($Process)
     if ($overlayInitialized) { return $true }
-    
     try {
         Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
-        
         $xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="RobloxOverlay" 
-        WindowStyle="None" 
-        AllowsTransparency="True" 
-        Background="Transparent" 
-        Topmost="True" 
-        ShowInTaskbar="False"
-        IsHitTestVisible="False">
+        Title="RobloxOverlay" WindowStyle="None" AllowsTransparency="True" 
+        Background="Transparent" Topmost="True" ShowInTaskbar="False" IsHitTestVisible="False">
     <Canvas Name="OverlayCanvas" />
 </Window>
 "@
@@ -780,10 +618,9 @@ function Initialize-Overlay {
 
 function Update-Overlay {
     param($Connection, $Game)
-    
     if (-not $overlayInitialized -or -not $window) { return }
     
-    # Keep window sized/positioned correctly in case Roblox resizes/moves
+    # Keep window sized/positioned correctly
     $rect = New-Object Win32Helper+RECT
     if ([Win32Helper]::GetWindowRect($process.MainWindowHandle, [ref]$rect)) {
         $window.Left = $rect.Left
@@ -793,31 +630,29 @@ function Update-Overlay {
     }
 
     $handle = $Connection.Handle
-    $visualEnginePtr = [RbxMem.Rbx]::OffsetOf('VisualEngine.Pointer')
+    $vePtrOffset = [RbxMem.Rbx]::OffsetOf('VisualEngine.Pointer')
     $viewMatrixOffset = [RbxMem.Rbx]::OffsetOf('VisualEngine.ViewMatrix')
     
     $viewMatrixAddr = 0
-    if ($visualEnginePtr -gt 0) {
-        $vePtr = [RbxMem.Mem]::U64($handle, [uint64]$Connection.BaseAddress + $visualEnginePtr)
-        if ($vePtr -gt 0) {
-            $viewMatrixAddr = $vePtr + $viewMatrixOffset
-        }
+    if ($vePtrOffset -gt 0) {
+        $vePtr = [RbxMem.Mem]::U64($handle, [uint64]$Connection.BaseAddress + $vePtrOffset)
+        if ($vePtr -gt 0) { $viewMatrixAddr = $vePtr + $viewMatrixOffset }
     }
 
     $activePlayers = @{}
     
     if ($viewMatrixAddr -gt 0 -and $Game -and $Game.Players -gt 0) {
-        $children = [RbxMem.Rbx]::Children($handle, $Game.Players)
-        foreach ($child in $children) {
+        foreach ($child in [RbxMem.Rbx]::Children($handle, $Game.Players)) {
             if ([RbxMem.Rbx]::ReadClass($handle, $child) -eq 'Player') {
                 $name = [RbxMem.Rbx]::ReadName($handle, $child)
                 
-                # Skip yourself
+                # SKIP YOURSELF
                 if ($name -eq $Game.LocalName) { continue }
                 
                 $modelInstance = [RbxMem.Mem]::U64($handle, $child + [RbxMem.Rbx]::OffsetOf('Player.ModelInstance'))
                 if ($modelInstance -eq 0) { continue }
                 
+                # Actively scan position constantly
                 $rootPos = [RbxMem.Rbx]::GetRootPosition($handle, $modelInstance)
                 if ($null -eq $rootPos) { continue }
                 
@@ -832,17 +667,15 @@ function Update-Overlay {
         }
     }
     
-    # Remove ellipses for players no longer visible or disconnected
-    $existingNames = @($script:playerEllipses.Keys)
-    foreach ($name in $existingNames) {
+    # Remove ellipses for players no longer visible
+    foreach ($name in @($script:playerEllipses.Keys)) {
         if (-not $activePlayers.ContainsKey($name)) {
-            $ellipse = $script:playerEllipses[$name]
-            $canvas.Children.Remove($ellipse)
+            $canvas.Children.Remove($script:playerEllipses[$name])
             $script:playerEllipses.Remove($name)
         }
     }
     
-    # Add or update ellipses for active players
+    # Add or update ellipses
     foreach ($name in $activePlayers.Keys) {
         $pos = $activePlayers[$name]
         $x = $pos[0] - 5  # Center the 10px circle
@@ -868,9 +701,8 @@ function Update-Overlay {
 }
 
 # =============================================================================================
-# 6. Loop: attach, count players, sample CPU, update overlay
+# 5. Main Loop
 # =============================================================================================
-
 $connection = $null
 $game = $null
 $gameAnnounced = $false
@@ -888,37 +720,22 @@ while ($true) {
 
     $process = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue |
         Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
-    if (-not $process) {
-        $process = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Select-Object -First 1
-    }
+    if (-not $process) { $process = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Select-Object -First 1 }
 
     if (-not $process) {
-        if ($connection) {
-            [void][RbxMem.Mem]::CloseHandle($connection.Handle)
-            $connection = $null
-            $game = $null
-            $gameAnnounced = $false
-        }
-        if ($lastNote -ne 'closed') {
-            Write-Host '[.] Roblox is not running - waiting for it to start' -ForegroundColor Yellow
-            $lastNote = 'closed'
-        }
+        if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle); $connection = $null; $game = $null; $gameAnnounced = $false }
+        if ($lastNote -ne 'closed') { Write-Host '[.] Roblox is not running - waiting...' -ForegroundColor Yellow; $lastNote = 'closed' }
         $lastSample = $null
         Start-Sleep -Milliseconds ([Math]::Max(250, $IntervalMs))
         continue
     }
     $lastNote = ''
 
-    $playerCount = $null
     try {
         if (-not $connection -or $connection.Pid -ne $process.Id) {
             if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
-            $connection = $null
-            $game = $null
-            $gameAnnounced = $false
+            $connection = $null; $game = $null; $gameAnnounced = $false
             $connection = Connect-Roblox -Process $process
-            
-            # Initialize overlay once we have a valid connection
             if (-not $NoOverlay) { Initialize-Overlay -Process $process }
         }
 
@@ -929,33 +746,26 @@ while ($true) {
 
         if ($game) {
             if (-not $gameAnnounced) {
-                Write-Host ("[+] in game as {0}  (place {1})" -f $game.LocalName, $game.PlaceId) -ForegroundColor Green
+                Write-Host ("[+] in game as {0} (place {1})" -f $game.LocalName, $game.PlaceId) -ForegroundColor Green
                 $gameAnnounced = $true
             }
             $playerCount = Get-PlayerCount -Connection $connection -Game $game
         }
     } catch {
-        $message = $_.Exception.Message
-        if ($message -ne $lastReadError) {
-            Write-Host ("[!] {0}" -f $message) -ForegroundColor Red
-            $lastReadError = $message
+        if ($_.Exception.Message -ne $lastReadError) {
+            Write-Host ("[!] {0}" -f $_.Exception.Message) -ForegroundColor Red
+            $lastReadError = $_.Exception.Message
         }
         if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
-        $connection = $null
-        $game = $null
-        $gameAnnounced = $false
+        $connection = $null; $game = $null; $gameAnnounced = $false
     }
 
-    # ---- Overlay Update ----
+    # ---- Active Overlay Update (runs every ~25ms = 40 times per second) ----
     if (-not $NoOverlay -and $connection -and $game -and $overlayInitialized) {
-        try {
-            Update-Overlay -Connection $connection -Game $game
-        } catch {
-            # Silently fail overlay update to prevent crashing the main monitor loop
-        }
+        try { Update-Overlay -Connection $connection -Game $game } catch { }
     }
 
-    # ---- CPU sample, with the player count echoed after it ----
+    # ---- CPU Sample ----
     try {
         if (($now - $lastConsole).TotalMilliseconds -ge $IntervalMs) {
             $cpu = ($process | Measure-Object -Property CPU -Sum).Sum
@@ -970,14 +780,11 @@ while ($true) {
             $lastSample = [pscustomobject]@{ Cpu = $cpu; Time = $now; Pid = $process.Id }
             $lastConsole = $now
         }
-    } catch {
-        Write-Host ("[!] cpu sample failed: {0}" -f $_.Exception.Message) -ForegroundColor Red
-    }
+    } catch { }
 
     Start-Sleep -Milliseconds 25
 }
 
 if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
 if ($window) { $window.Close() }
-
-Write-Log ("[*] stopped after {0:N0}s as requested" -f ((Get-Date) - $started).TotalSeconds) 'Cyan'
+Write-Log ("[*] stopped after {0:N0}s" -f ((Get-Date) - $started).TotalSeconds) 'Cyan'
