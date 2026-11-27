@@ -380,8 +380,6 @@ namespace RbxMem
             return 0;
         }
 
-        // MODERN ROBLOX ESP: Read CFrame directly from BasePart (HumanoidRootPart is a BasePart)
-        // CFrame is 64 bytes. The first 12 bytes are the X, Y, Z world position.
         public static float[] GetRootPosition(IntPtr handle, ulong modelInstance)
         {
             if (modelInstance == 0) return null;
@@ -396,8 +394,6 @@ namespace RbxMem
             pos[1] = BitConverter.ToSingle(cframeBytes, 4);
             pos[2] = BitConverter.ToSingle(cframeBytes, 8);
             
-            // GUARD: If position is exactly 0,0,0, it's a read failure. 
-            // Returning null prevents the "dot stuck in center of screen" bug.
             if (pos[0] == 0f && pos[1] == 0f && pos[2] == 0f) return null;
             
             return pos;
@@ -412,7 +408,7 @@ namespace RbxMem
             Buffer.BlockCopy(vmBytes, 0, vm, 0, 64);
 
             float w = vm[3] * worldPos[0] + vm[7] * worldPos[1] + vm[11] * worldPos[2] + vm[15];
-            if (w < 0.01f) return null; // Behind camera
+            if (w < 0.01f) return null;
 
             float x = vm[0] * worldPos[0] + vm[4] * worldPos[1] + vm[8] * worldPos[2] + vm[12];
             float y = vm[1] * worldPos[0] + vm[5] * worldPos[1] + vm[9] * worldPos[2] + vm[13];
@@ -431,7 +427,7 @@ if (-not ([System.Management.Automation.PSTypeName]'RbxMem.Mem').Type) {
 }
 
 # =============================================================================================
-# 2. Offsets (Updated to latest stable external ESP offsets)
+# 2. Offsets
 # =============================================================================================
 $embeddedOffsets = @{
     'FakeDataModel.Pointer'       = [uint64]0x690D168
@@ -493,10 +489,11 @@ function Get-MissingOffsets {
     return $missing
 }
 
-# FIXED: Merges web offsets with embedded offsets so missing web keys fall back to embedded values
 function Resolve-Offsets {
     param([string]$LocalVersion)
     $table = @{}
+    
+    # Start with embedded offsets as the base
     foreach ($k in $embeddedOffsets.Keys) { $table[$k] = $embeddedOffsets[$k] }
     
     $source = 'embedded'
@@ -507,17 +504,26 @@ function Resolve-Offsets {
         $text = if ($response -is [string]) { $response } else { [string]$response.Content }
         $webTable = Get-OffsetTable -Text $text
         
-        # Merge web offsets over embedded
-        foreach ($k in $webTable.Keys) { $table[$k] = $webTable[$k] }
-        
-        # Handle common unprefixed keys from web dumps
-        if ($webTable.ContainsKey('CFrame') -and -not $table.ContainsKey('BasePart.CFrame')) {
-            $table['BasePart.CFrame'] = $webTable['CFrame']
+        # Map web dump keys to our expected keys
+        $keyMappings = @{
+            'CFrame' = 'BasePart.CFrame'
+            'viewmatrix' = 'VisualEngine.ViewMatrix'
+            'ViewMatrix' = 'VisualEngine.ViewMatrix'
+            'FakeDataModelPointer' = 'FakeDataModel.Pointer'
+            'DataModelPtrToRealDataModel' = 'FakeDataModel.RealDataModel'
+            'Children' = 'Instance.ChildrenStart'
+            'ChildSize' = 'Instance.ChildrenEnd'
+            'ClassDescriptor' = 'Instance.ClassDescriptor'
+            'LocalPlayer' = 'Player.LocalPlayer'
+            'ModelInstance' = 'Player.ModelInstance'
+            'VisualEnginePointer' = 'VisualEngine.Pointer'
         }
-        if ($webTable.ContainsKey('viewmatrix')) {
-            $table['VisualEngine.ViewMatrix'] = $webTable['viewmatrix']
-        } elseif ($webTable.ContainsKey('ViewMatrix')) {
-            $table['VisualEngine.ViewMatrix'] = $webTable['ViewMatrix']
+        
+        foreach ($webKey in $keyMappings.Keys) {
+            if ($webTable.ContainsKey($webKey)) {
+                $ourKey = $keyMappings[$webKey]
+                $table[$ourKey] = $webTable[$webKey]
+            }
         }
         
         $source = 'web'
@@ -641,7 +647,6 @@ function Update-Overlay {
     param($Connection, $Game)
     if (-not $overlayInitialized -or -not $window) { return }
     
-    # Keep window sized/positioned correctly
     $rect = New-Object Win32Helper+RECT
     if ([Win32Helper]::GetWindowRect($process.MainWindowHandle, [ref]$rect)) {
         $window.Left = $rect.Left
@@ -667,17 +672,14 @@ function Update-Overlay {
             if ([RbxMem.Rbx]::ReadClass($handle, $child) -eq 'Player') {
                 $name = [RbxMem.Rbx]::ReadName($handle, $child)
                 
-                # SKIP YOURSELF
                 if ($name -eq $Game.LocalName) { continue }
                 
                 $modelInstance = [RbxMem.Mem]::U64($handle, $child + [RbxMem.Rbx]::OffsetOf('Player.ModelInstance'))
                 if ($modelInstance -eq 0) { continue }
                 
-                # Actively scan position constantly
                 $rootPos = [RbxMem.Rbx]::GetRootPosition($handle, $modelInstance)
                 if ($null -eq $rootPos) { continue }
                 
-                # Offset Y slightly to render "below feet" (-2.5 studs)
                 $rootPos[1] = $rootPos[1] - 2.5
                 
                 $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $viewMatrixAddr, $rootPos, $window.Width, $window.Height)
@@ -688,7 +690,6 @@ function Update-Overlay {
         }
     }
     
-    # Remove ellipses for players no longer visible
     foreach ($name in @($script:playerEllipses.Keys)) {
         if (-not $activePlayers.ContainsKey($name)) {
             $canvas.Children.Remove($script:playerEllipses[$name])
@@ -696,10 +697,9 @@ function Update-Overlay {
         }
     }
     
-    # Add or update ellipses
     foreach ($name in $activePlayers.Keys) {
         $pos = $activePlayers[$name]
-        $x = $pos[0] - 5  # Center the 10px circle
+        $x = $pos[0] - 5
         $y = $pos[1] - 5
         
         if ($script:playerEllipses.ContainsKey($name)) {
@@ -781,12 +781,10 @@ while ($true) {
         $connection = $null; $game = $null; $gameAnnounced = $false
     }
 
-    # ---- Active Overlay Update (runs every ~25ms = 40 times per second) ----
     if (-not $NoOverlay -and $connection -and $game -and $overlayInitialized) {
         try { Update-Overlay -Connection $connection -Game $game } catch { }
     }
 
-    # ---- CPU Sample ----
     try {
         if (($now - $lastConsole).TotalMilliseconds -ge $IntervalMs) {
             $cpu = ($process | Measure-Object -Property CPU -Sum).Sum
