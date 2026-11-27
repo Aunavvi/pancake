@@ -2,24 +2,26 @@
     monitor.ps1 - console-only Roblox monitor: CPU + live player count.
     No overlay, no ESP, nothing drawn on screen.
 
+    Writes nothing to disk: no log, no cache, no trace. Everything it reports appears
+    in this window and nowhere else.
+
     It cannot close on you when something goes wrong:
 
       * The script runs the monitor as a child process and watches it from this window.
       * If that child ever disappears - exception, crash, silent termination, anything -
-        this window stays open, prints the exit code, the meaning of that code and the
-        last lines of the log, and waits for you to press Enter.
+        this window stays open, prints the exit code and what that code means, and waits
+        for you to press Enter.
       * A script-level trap prints any normal error the same way instead of letting the
         window vanish.
 
     Usage:
         powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1
         powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1 -NoWatchdog
-        powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1 -Seconds 30 -Trace
+        powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1 -Seconds 30
 
     Options:
         -IntervalMs   how often the CPU line prints (default 1000)
         -NoWatchdog   run the loop in this process instead of a watched child
-        -Trace        stamp every loop stage to %TEMP%\rbxmonitor-trace.txt
         -Seconds      stop by itself after N seconds (0 = run until Ctrl+C)
 #>
 
@@ -30,27 +32,16 @@ param(
     [string]$OffsetsUrl = 'https://offsets.imtheo.lol/offsets.hpp',
     [int]$Seconds = 0,
     [Switch]$Child,
-    [Switch]$NoWatchdog,
-    [Switch]$Trace
+    [Switch]$NoWatchdog
 )
 
 $ErrorActionPreference = 'Stop'
 
-$logPath   = Join-Path ([System.IO.Path]::GetTempPath()) 'rbxmonitor.log'
-$tracePath = Join-Path ([System.IO.Path]::GetTempPath()) 'rbxmonitor-trace.txt'
-
+# Console output only - this script writes nothing to disk.
 function Write-Log {
     param([string]$Text, [string]$Colour = 'Gray')
 
     Write-Host $Text -ForegroundColor $Colour
-    try { Add-Content -LiteralPath $logPath -Value ("{0:yyyy-MM-dd HH:mm:ss}  {1}" -f (Get-Date), $Text) -ErrorAction Stop } catch { }
-}
-
-function Trace-Phase {
-    param([string]$Phase)
-
-    if (-not $Trace) { return }
-    try { [System.IO.File]::AppendAllText($tracePath, ("{0:HH:mm:ss.fff}  {1}{2}" -f (Get-Date), $Phase, [Environment]::NewLine)) } catch { }
 }
 
 # Turns an exit code into a sentence a human can act on.
@@ -61,7 +52,7 @@ function Get-ExitMeaning {
 
     switch ([uint32]$Code) {
         0x00000000 { return 'clean exit - the monitor loop ended by itself' }
-        0x00000001 { return 'the script stopped itself - the reason is in the log below' }
+        0x00000001 { return 'the script stopped itself - the reason was printed above' }
         0xC000013A { return 'console closed / Ctrl+C / Ctrl+Break' }
         0xC0000005 { return 'ACCESS VIOLATION - native crash' }
         0xC0000409 { return 'FAIL-FAST / stack buffer overrun - native crash' }
@@ -81,25 +72,14 @@ function Hold-Open {
     Write-Host '==================================================================' -ForegroundColor $Colour
     if ($Details) { Write-Host $Details }
 
-    try {
-        if (Test-Path -LiteralPath $logPath) {
-            Write-Host ''
-            Write-Host ('--- last lines of {0} ---' -f $logPath) -ForegroundColor DarkGray
-            Get-Content -LiteralPath $logPath | Select-Object -Last 12
-        }
-    } catch { }
-
-    Write-Host ''
-    Write-Host ("log file: {0}" -f $logPath) -ForegroundColor Yellow
     if (-not [Console]::IsInputRedirected) {
         try { [void](Read-Host 'Press Enter to close') } catch { }
     }
 }
 
-# Whatever would otherwise kill the host silently gets printed, logged and left on screen.
+# Whatever would otherwise kill the host silently gets printed and left on screen.
 trap {
     $detail = ("[!] FATAL {0}`n{1}" -f $_.Exception.Message, $_.ScriptStackTrace)
-    try { Add-Content -LiteralPath $logPath -Value $detail -ErrorAction Stop } catch { }
     Hold-Open '[!] the monitor failed' $detail
     exit 1
 }
@@ -128,10 +108,8 @@ function Invoke-Watchdog {
         '-IntervalMs', $IntervalMs,
         '-OffsetsUrl', $OffsetsUrl
     )
-    if ($Trace) { $childArgs += '-Trace' }
 
     Write-Host '[*] starting the monitor as a watched child process - this window stays open.' -ForegroundColor Cyan
-    Write-Host ("[*] log: {0}" -f $logPath) -ForegroundColor DarkGray
 
     $child = Start-Process -FilePath $exe -ArgumentList $childArgs -NoNewWindow -PassThru
 
@@ -150,8 +128,7 @@ function Invoke-Watchdog {
 
     $extra = @'
 The monitor never asks to exit, so this was not a normal stop. The exit code above
-says what happened; if it is 0 or missing, the process was terminated from outside
-and the last log lines below are the only evidence left.
+says what happened; if it is 0 or missing, the process was terminated from outside.
 
 This window stays open on purpose - press Enter when you have read it.
 '@
@@ -522,8 +499,6 @@ if (-not ([System.Management.Automation.PSTypeName]'RbxMem.Mem').Type) {
 # 3. Offsets
 # =============================================================================================
 
-$offsetsCachePath = Join-Path ([System.IO.Path]::GetTempPath()) 'rbxmonitor-offsets.hpp'
-
 # Only used when neither the cache nor the web copy is reachable.
 $embeddedOffsets = @{
     'FakeDataModel.Pointer'       = [uint64]0x8e16368
@@ -635,23 +610,11 @@ function Get-MissingOffsets {
     return $missing
 }
 
-# Cache (only when it matches the client), then the live URL, then a stale cache, then embedded.
+# Live URL, then the embedded copy. Nothing is written to disk.
 function Resolve-Offsets {
     param([string]$LocalVersion)
 
     $localKey = ConvertTo-VersionKey -Version $LocalVersion
-
-    $cachedText = $null
-    if (Test-Path -LiteralPath $offsetsCachePath) {
-        try { $cachedText = Get-Content -LiteralPath $offsetsCachePath -Raw -ErrorAction Stop } catch { $cachedText = $null }
-    }
-
-    if ($cachedText) {
-        $cachedVersion = Get-OffsetsVersion -Text $cachedText
-        if ($localKey -and (ConvertTo-VersionKey -Version $cachedVersion) -eq $localKey) {
-            return [pscustomobject]@{ Table = (Get-OffsetTable -Text $cachedText); Version = $cachedVersion; Source = 'cache'; VersionOk = $true }
-        }
-    }
 
     try {
         $request = @{ Uri = $OffsetsUrl; TimeoutSec = 10; ErrorAction = 'Stop' }
@@ -662,14 +625,8 @@ function Resolve-Offsets {
         $version = Get-OffsetsVersion -Text $text
         $versionOk = [bool]($localKey -and (ConvertTo-VersionKey -Version $version) -eq $localKey)
 
-        try { Set-Content -LiteralPath $offsetsCachePath -Value $text -Encoding UTF8 -ErrorAction Stop } catch { }
-
         return [pscustomobject]@{ Table = (Get-OffsetTable -Text $text); Version = $version; Source = 'web'; VersionOk = $versionOk }
-    } catch {
-        if ($cachedText) {
-            return [pscustomobject]@{ Table = (Get-OffsetTable -Text $cachedText); Version = (Get-OffsetsVersion -Text $cachedText); Source = 'cache (stale)'; VersionOk = $false }
-        }
-    }
+    } catch { }
 
     return [pscustomobject]@{ Table = $embeddedOffsets; Version = $null; Source = 'embedded'; VersionOk = $false }
 }
@@ -832,16 +789,13 @@ $lastReadError = ''
 $lastConsole = [datetime]::MinValue
 $started = Get-Date
 
-Trace-Phase 'start'
-Write-Log ("[*] Watching {0} - Ctrl+C to stop   (log: {1})" -f $ProcessName, $logPath) 'Cyan'
+Write-Log ("[*] Watching {0} - Ctrl+C to stop" -f $ProcessName) 'Cyan'
 
 while ($true) {
-    Trace-Phase 'A-loop-top'
 
     if ($Seconds -gt 0 -and ((Get-Date) - $started).TotalSeconds -ge $Seconds) { break }
 
     $now = Get-Date
-    Trace-Phase 'B-before-process-lookup'
 
     $process = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue |
         Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
@@ -877,8 +831,6 @@ while ($true) {
             $connection = Connect-Roblox -Process $process
         }
 
-        Trace-Phase 'C-attached'
-
         if (-not (Test-Game -Connection $connection -Game $game)) {
             $game = Resolve-Game -Connection $connection
             $gameAnnounced = $false
@@ -892,14 +844,12 @@ while ($true) {
 
             $playerCount = Get-PlayerCount -Connection $connection -Game $game
         }
-        Trace-Phase 'D-after-playercount'
     } catch {
         $message = $_.Exception.Message
         if ($message -ne $lastReadError) {
             Write-Host ("[!] {0}" -f $message) -ForegroundColor Red
             $lastReadError = $message
         }
-        try { Add-Content -LiteralPath $logPath -Value ("{0:yyyy-MM-dd HH:mm:ss}  [!] {1}" -f (Get-Date), $message) -ErrorAction Stop } catch { }
         if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
         $connection = $null
         $game = $null
@@ -917,21 +867,16 @@ while ($true) {
                     $percent = ($cpu - $lastSample.Cpu) / $elapsed * 100 / [Environment]::ProcessorCount
                     $playersText = if ($null -ne $playerCount) { [string]$playerCount } else { '-' }
                     Write-Host ("{0:HH:mm:ss}   CPU {1,6:N1}%   |   players: {2}" -f $now, $percent, $playersText)
-                    try {
-                        Add-Content -LiteralPath $logPath -Value ("{0:yyyy-MM-dd HH:mm:ss}   CPU {1,6:N1}%   |   players: {2}" -f $now, $percent, $playersText) -ErrorAction Stop
-                    } catch { }
                 }
             }
 
             $lastSample = [pscustomobject]@{ Cpu = $cpu; Time = $now; Pid = $process.Id }
             $lastConsole = $now
         }
-        Trace-Phase 'E-after-cpu-line'
     } catch {
         Write-Host ("[!] cpu sample failed: {0}" -f $_.Exception.Message) -ForegroundColor Red
     }
 
-    Trace-Phase 'F-loop-end'
     Start-Sleep -Milliseconds 25
 }
 
