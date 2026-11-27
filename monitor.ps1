@@ -4,6 +4,7 @@
     
     Usage:
         powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1
+        powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1 -NoWatchdog
         powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1 -NoOverlay
 #>
 
@@ -43,15 +44,30 @@ function Hold-Open {
     Write-Host $Title -ForegroundColor $Colour
     Write-Host '==================================================================' -ForegroundColor $Colour
     if ($Details) { Write-Host $Details }
+    Write-Host ''
+    Write-Host 'Window will stay open for 10 seconds so you can read the error...' -ForegroundColor Yellow
+    Start-Sleep -Seconds 10
     if (-not [Console]::IsInputRedirected) {
-        try { [void](Read-Host 'Press Enter to close') } catch { }
+        try { [void](Read-Host 'Press Enter to close (or wait)') } catch { }
     }
 }
 
 trap {
-    if ($window) { $window.Close() }
-    $detail = ("[!] FATAL {0}`n{1}" -f $_.Exception.Message, $_.ScriptStackTrace)
-    Hold-Open '[!] the monitor failed' $detail
+    Write-Host ''
+    Write-Host '==================================================================' -ForegroundColor Red
+    Write-Host '[!] FATAL ERROR' -ForegroundColor Red
+    Write-Host '==================================================================' -ForegroundColor Red
+    Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host ''
+    Write-Host "Stack Trace:" -ForegroundColor Yellow
+    Write-Host $_.ScriptStackTrace -ForegroundColor Yellow
+    Write-Host ''
+    Write-Host 'Window will stay open for 15 seconds...' -ForegroundColor Yellow
+    Start-Sleep -Seconds 15
+    if (-not [Console]::IsInputRedirected) {
+        try { [void](Read-Host 'Press Enter to close') } catch { }
+    }
+    if ($window) { try { $window.Close() } catch { } }
     exit 1
 }
 
@@ -85,7 +101,7 @@ function Invoke-Watchdog {
     $code = $null
     try { if ($child.HasExited) { $code = $child.ExitCode } } catch { }
     
-    Hold-Open ('[!] Monitor ended: {0}' -f (Get-ExitMeaning $code)) 'The window stays open on purpose. Press Enter to close.'
+    Hold-Open ('[!] Monitor ended: {0}' -f (Get-ExitMeaning $code)) 'The window stays open on purpose.'
 }
 
 if (-not $Child -and -not $NoWatchdog) {
@@ -100,6 +116,8 @@ if (-not $Child -and -not $NoWatchdog) {
 # =============================================================================================
 # 1. Memory Engine
 # =============================================================================================
+Write-Host '[*] Loading memory engine...' -ForegroundColor DarkGray
+
 $win32Signature = @"
 using System;
 using System.Runtime.InteropServices;
@@ -112,7 +130,10 @@ public class Win32Helper {
     public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 }
 "@
-try { Add-Type -TypeDefinition $win32Signature -ErrorAction SilentlyContinue } catch { }
+try { Add-Type -TypeDefinition $win32Signature -ErrorAction Stop } catch {
+    Write-Host "[!] Failed to load Win32Helper: $($_.Exception.Message)" -ForegroundColor Red
+    throw
+}
 
 $engineSource = @'
 using System;
@@ -422,8 +443,14 @@ namespace RbxMem
 }
 '@
 
-if (-not ([System.Management.Automation.PSTypeName]'RbxMem.Mem').Type) {
-    Add-Type -TypeDefinition $engineSource -Language CSharp -ErrorAction Stop
+try {
+    if (-not ([System.Management.Automation.PSTypeName]'RbxMem.Mem').Type) {
+        Add-Type -TypeDefinition $engineSource -Language CSharp -ErrorAction Stop
+    }
+    Write-Host '[+] Memory engine loaded successfully' -ForegroundColor Green
+} catch {
+    Write-Host "[!] Failed to load memory engine: $($_.Exception.Message)" -ForegroundColor Red
+    throw
 }
 
 # =============================================================================================
@@ -493,7 +520,6 @@ function Resolve-Offsets {
     param([string]$LocalVersion)
     $table = @{}
     
-    # Start with embedded offsets as the base
     foreach ($k in $embeddedOffsets.Keys) { $table[$k] = $embeddedOffsets[$k] }
     
     $source = 'embedded'
@@ -504,7 +530,6 @@ function Resolve-Offsets {
         $text = if ($response -is [string]) { $response } else { [string]$response.Content }
         $webTable = Get-OffsetTable -Text $text
         
-        # Map web dump keys to our expected keys
         $keyMappings = @{
             'CFrame' = 'BasePart.CFrame'
             'viewmatrix' = 'VisualEngine.ViewMatrix'
@@ -614,7 +639,7 @@ function Initialize-Overlay {
     param($Process)
     if ($overlayInitialized) { return $true }
     try {
-        Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+        Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase -ErrorAction Stop
         $xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -636,6 +661,7 @@ function Initialize-Overlay {
         
         $window.Show()
         $script:overlayInitialized = $true
+        Write-Host '[+] Overlay initialized' -ForegroundColor Green
         return $true
     } catch {
         Write-Host "[!] Failed to initialize overlay: $($_.Exception.Message)" -ForegroundColor Red
