@@ -43,7 +43,8 @@ param(
     [int]$IntervalMs = 500,
     [string]$OffsetsUrl = 'https://offsets.imtheo.lol/offsets.hpp',
     [Switch]$NoEsp,
-    [int]$Seconds = 0
+    [int]$Seconds = 0,
+    [Switch]$Trace
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,6 +56,17 @@ function Write-Log {
 
     Write-Host $Text -ForegroundColor $Colour
     try { Add-Content -LiteralPath $logPath -Value ("{0:yyyy-MM-dd HH:mm:ss}  {1}" -f (Get-Date), $Text) -ErrorAction Stop } catch { }
+}
+
+$tracePath = Join-Path ([System.IO.Path]::GetTempPath()) 'rbxmonitor-trace.txt'
+
+# Opt-in phase heartbeat: with -Trace, every loop stage is stamped to a file, so if the
+# process ever disappears the last line says exactly which stage it was in.
+function Trace-Phase {
+    param([string]$Phase)
+
+    if (-not $Trace) { return }
+    try { [System.IO.File]::AppendAllText($tracePath, ("{0:HH:mm:ss.fff}  {1}{2}" -f (Get-Date), $Phase, [Environment]::NewLine)) } catch { }
 }
 
 # Whatever would otherwise kill the host silently gets printed, logged, and left on screen.
@@ -1070,18 +1082,23 @@ $lastPaintError = ''
 
 Write-Log ("[*] Watching {0} - Ctrl+C to stop   (log: {1})" -f $ProcessName, $logPath) 'Cyan'
 
+Trace-Phase 'start'
+
 while ($true) {
+    Trace-Phase 'A-loop-top'
 
     if ($Seconds -gt 0 -and ((Get-Date) - $started).TotalSeconds -ge $Seconds) { break }
 
     # Let the overlay paint.
     if ($overlay) { [System.Windows.Forms.Application]::DoEvents() }
+    Trace-Phase 'B-after-doevents'
 
     $now = Get-Date
     $process = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
     if (-not $process) {
         $process = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Select-Object -First 1
     }
+    Trace-Phase 'C-after-process-lookup'
 
     if (-not $process) {
         if ($connection) {
@@ -1091,6 +1108,7 @@ while ($true) {
             $gameAnnounced = $false
             $characterCache.Clear()
         }
+        Trace-Phase 'Z-waiting-for-roblox'
         if ($overlay) { $overlay.SetFrame($null, (New-Object 'RbxOverlay.Marker[]' 0)); $overlay.Invalidate() }
         if ($overlay) { $overlay.Hide() }
 
@@ -1130,9 +1148,11 @@ while ($true) {
             }
 
             $playerCount = Get-PlayerCount -Connection $connection -Game $game
+            Trace-Phase 'C2-after-playercount'
 
             if ($overlay) {
                 $frame = Update-EspFrame -Connection $connection -Game $game -Cache $characterCache
+                Trace-Phase 'C3-after-espframe'
             }
         }
     } catch {
@@ -1147,6 +1167,8 @@ while ($true) {
         $gameAnnounced = $false
         $characterCache.Clear()
     }
+
+    Trace-Phase 'D-after-players-and-esp'
 
     # ---- overlay: follow the client window, draw only while Roblox is focused ----
     if ($overlay) {
@@ -1177,6 +1199,8 @@ while ($true) {
         }
     }
 
+    Trace-Phase 'E-after-overlay-block'
+
     # ---- CPU sample, with the player count echoed after it ----
     try {
     if (($now - $lastConsole).TotalMilliseconds -ge $IntervalMs) {
@@ -1203,6 +1227,7 @@ while ($true) {
         Write-Log ("[!] cpu sample failed: {0}" -f $_.Exception.Message) 'Red'
     }
 
+    Trace-Phase 'F-loop-end'
     Start-Sleep -Milliseconds 25
 }
 
