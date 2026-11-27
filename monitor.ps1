@@ -48,8 +48,29 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+$logPath = Join-Path ([System.IO.Path]::GetTempPath()) 'rbxmonitor.log'
+
+function Write-Log {
+    param([string]$Text, [string]$Colour = 'Gray')
+
+    Write-Host $Text -ForegroundColor $Colour
+    try { Add-Content -LiteralPath $logPath -Value ("{0:yyyy-MM-dd HH:mm:ss}  {1}" -f (Get-Date), $Text) -ErrorAction Stop } catch { }
+}
+
+# Whatever would otherwise kill the host silently gets printed, logged, and left on screen.
+trap {
+    $detail = ("[!] FATAL {0}`n{1}" -f $_.Exception.Message, $_.ScriptStackTrace)
+    try { Add-Content -LiteralPath $logPath -Value $detail -ErrorAction Stop } catch { }
+    Write-Host $detail -ForegroundColor Red
+    Write-Host ("    log: {0}" -f $logPath) -ForegroundColor Yellow
+    if (-not [Console]::IsInputRedirected) { [void](Read-Host 'Press Enter to close') }
+    exit 1
+}
+
 if (-not [Environment]::Is64BitProcess) {
-    Write-Host '[!] Run this from 64-bit PowerShell: a 32-bit process cannot hold Roblox 64-bit addresses.' -ForegroundColor Red
+    Write-Host '[!] This must run in 64-bit PowerShell: a 32-bit host cannot hold Roblox 64-bit addresses.' -ForegroundColor Red
+    Write-Host '    Use C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe (never SysWOW64), then run again.' -ForegroundColor Yellow
+    if (-not [Console]::IsInputRedirected) { [void](Read-Host 'Press Enter to close') }
     exit 1
 }
 
@@ -525,8 +546,13 @@ namespace RbxOverlay
             Markers = markers;
         }
 
+        // Set when a paint throws, so a drawing problem can never kill the host process.
+        public static string LastError = "";
+
         protected override void OnPaint(PaintEventArgs e)
         {
+            try
+            {
             base.OnPaint(e);
 
             float[] matrix = Matrix;
@@ -535,7 +561,7 @@ namespace RbxOverlay
 
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
             float width = ClientSize.Width;
             float height = ClientSize.Height;
@@ -580,6 +606,11 @@ namespace RbxOverlay
                 string position = string.Format("{0:0}, {1:0}, {2:0}", marker.X, marker.Y, marker.Z);
                 SizeF positionSize = g.MeasureString(position, positionFont);
                 DrawOutlinedText(g, position, positionFont, sx - positionSize.Width / 2f, nameY + nameSize.Height - 3f, Color.FromArgb(214, 214, 214));
+            }
+            }
+            catch (Exception ex)
+            {
+                LastError = ex.GetType().Name + ": " + ex.Message;
             }
         }
 
@@ -1015,9 +1046,9 @@ if (-not $NoEsp) {
         if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
             Write-Host '[i] not STA - if the overlay misbehaves, run Windows PowerShell (powershell.exe).' -ForegroundColor DarkGray
         }
-        Write-Host '[+] overlay: click-through markers, name + position under each living character' -ForegroundColor Green
+        Write-Log '[+] overlay: click-through markers, name + position under each living character' 'Green'
     } catch {
-        Write-Host ("[!] overlay unavailable: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+        Write-Log ("[!] overlay unavailable: {0}" -f $_.Exception.Message) 'Yellow'
         $overlay = $null
     }
 }
@@ -1035,8 +1066,9 @@ $lastConsole = [datetime]::MinValue
 $characterCache = @{}
 $started = Get-Date
 $espCount = 0
+$lastPaintError = ''
 
-Write-Host ("[*] Watching {0} - Ctrl+C to stop" -f $ProcessName) -ForegroundColor Cyan
+Write-Log ("[*] Watching {0} - Ctrl+C to stop   (log: {1})" -f $ProcessName, $logPath) 'Cyan'
 
 while ($true) {
 
@@ -1118,6 +1150,7 @@ while ($true) {
 
     # ---- overlay: follow the client window, draw only while Roblox is focused ----
     if ($overlay) {
+        try {
         if ($frame -and $process.MainWindowHandle -ne [IntPtr]::Zero -and
             [RbxOverlay.Win32]::ForegroundProcessId() -eq $process.Id) {
 
@@ -1133,9 +1166,19 @@ while ($true) {
         }
 
         $overlay.Invalidate()
+
+        $paintError = [RbxOverlay.Overlay]::LastError
+        if ($paintError -and $paintError -ne $lastPaintError) {
+            Write-Log ("[!] overlay paint error (markers kept: {0}): {1}" -f $espCount, $paintError) 'Red'
+            $lastPaintError = $paintError
+        }
+        } catch {
+            Write-Log ("[!] overlay update failed: {0}" -f $_.Exception.Message) 'Red'
+        }
     }
 
     # ---- CPU sample, with the player count echoed after it ----
+    try {
     if (($now - $lastConsole).TotalMilliseconds -ge $IntervalMs) {
         $cpu = ($process | Measure-Object -Property CPU -Sum).Sum
 
@@ -1155,6 +1198,9 @@ while ($true) {
 
         $lastSample = [pscustomobject]@{ Cpu = $cpu; Time = $now; Pid = $process.Id }
         $lastConsole = $now
+    }
+    } catch {
+        Write-Log ("[!] cpu sample failed: {0}" -f $_.Exception.Message) 'Red'
     }
 
     Start-Sleep -Milliseconds 25
