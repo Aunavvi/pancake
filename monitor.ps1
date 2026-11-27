@@ -1,3 +1,22 @@
+<#
+    monitor.ps1 - console-only Roblox monitor: CPU + live player count + Entity Overlay.
+    No overlay, no ESP, nothing drawn on screen (unless overlay is enabled).
+
+    Writes nothing to disk: no log, no cache, no trace. Everything it reports appears
+    in this window and nowhere else.
+
+    Usage:
+        powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1
+        powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1 -NoWatchdog
+        powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1 -Seconds 30
+
+    Options:
+        -IntervalMs   how often the CPU line prints (default 1000)
+        -NoWatchdog   run the loop in this process instead of a watched child
+        -Seconds      stop by itself after N seconds (0 = run until Ctrl+C)
+        -NoOverlay    disable the visual entity overlay (console-only mode)
+#>
+
 [CmdletBinding()]
 param(
     [string]$ProcessName = 'RobloxPlayerBeta',
@@ -5,16 +24,19 @@ param(
     [string]$OffsetsUrl = 'https://offsets.imtheo.lol/offsets.hpp',
     [int]$Seconds = 0,
     [Switch]$Child,
-    [Switch]$NoWatchdog
+    [Switch]$NoWatchdog,
+    [Switch]$NoOverlay
 )
 
 $ErrorActionPreference = 'Stop'
 
+# Console output only - this script writes nothing to disk.
 function Write-Log {
     param([string]$Text, [string]$Colour = 'Gray')
     Write-Host $Text -ForegroundColor $Colour
 }
 
+# Turns an exit code into a sentence a human can act on.
 function Get-ExitMeaning {
     param($Code)
     if ($null -eq $Code -or $Code -eq '') { return 'the process ended without reporting a code (killed, or the host was torn down)' }
@@ -30,6 +52,7 @@ function Get-ExitMeaning {
     }
 }
 
+# Prints the problem and keeps the window on screen.
 function Hold-Open {
     param([string]$Title, [string]$Details = '', [string]$Colour = 'Red')
     Write-Host ''
@@ -42,7 +65,9 @@ function Hold-Open {
     }
 }
 
+# Whatever would otherwise kill the host silently gets printed and left on screen.
 trap {
+    if ($window) { $window.Close() }
     $detail = ("[!] FATAL {0}`n{1}" -f $_.Exception.Message, $_.ScriptStackTrace)
     Hold-Open '[!] the monitor failed' $detail
     exit 1
@@ -55,6 +80,10 @@ Use C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe (never SysWOW64), 
 '@
     exit 1
 }
+
+# =============================================================================================
+# 0. Watchdog: this window survives whatever happens to the monitor process
+# =============================================================================================
 
 function Invoke-Watchdog {
     $exe = (Get-Process -Id $PID).Path
@@ -103,6 +132,28 @@ if (-not $Child -and -not $NoWatchdog) {
         exit
     }
 }
+
+# =============================================================================================
+# 1. Memory engine
+# =============================================================================================
+
+$win32Signature = @"
+using System;
+using System.Runtime.InteropServices;
+
+public class Win32Helper {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+    [DllImport("user32.dll")]
+    public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+}
+"@
+try { Add-Type -TypeDefinition $win32Signature -ErrorAction SilentlyContinue } catch { }
 
 $engineSource = @'
 using System;
@@ -398,6 +449,46 @@ namespace RbxMem
             }
             return 0;
         }
+
+        public static float[] GetRootPosition(IntPtr handle, ulong modelInstance)
+        {
+            if (modelInstance == 0) return null;
+            ulong rootPart = FindChild(handle, modelInstance, "HumanoidRootPart");
+            if (rootPart == 0) return null;
+
+            ulong primitive = Mem.U64(handle, rootPart + OffsetOf("BasePart.Primitive"));
+            if (primitive == 0) return null;
+
+            byte[] posBytes = Mem.Bytes(handle, primitive + OffsetOf("Primitive.Position"), 12);
+            if (posBytes == null) return null;
+
+            float[] pos = new float[3];
+            pos[0] = BitConverter.ToSingle(posBytes, 0);
+            pos[1] = BitConverter.ToSingle(posBytes, 4);
+            pos[2] = BitConverter.ToSingle(posBytes, 8);
+            return pos;
+        }
+
+        public static float[] WorldToScreen(IntPtr handle, ulong viewMatrixAddr, float[] worldPos, int screenWidth, int screenHeight)
+        {
+            byte[] vmBytes = Mem.Bytes(handle, viewMatrixAddr, 64);
+            if (vmBytes == null) return null;
+            
+            float[] vm = new float[16];
+            Buffer.BlockCopy(vmBytes, 0, vm, 0, 64);
+
+            float w = vm[3] * worldPos[0] + vm[7] * worldPos[1] + vm[11] * worldPos[2] + vm[15];
+            if (w < 0.01f) return null;
+
+            float x = vm[0] * worldPos[0] + vm[4] * worldPos[1] + vm[8] * worldPos[2] + vm[12];
+            float y = vm[1] * worldPos[0] + vm[5] * worldPos[1] + vm[9] * worldPos[2] + vm[13];
+
+            float[] screenPos = new float[2];
+            screenPos[0] = (screenWidth / 2f) + (x * (screenWidth / 2f) / w);
+            screenPos[1] = (screenHeight / 2f) - (y * (screenHeight / 2f) / w);
+
+            return screenPos;
+        }
     }
 }
 '@
@@ -405,6 +496,10 @@ namespace RbxMem
 if (-not ([System.Management.Automation.PSTypeName]'RbxMem.Mem').Type) {
     Add-Type -TypeDefinition $engineSource -Language CSharp -ErrorAction Stop
 }
+
+# =============================================================================================
+# 3. Offsets
+# =============================================================================================
 
 $embeddedOffsets = @{
     'FakeDataModel.Pointer'       = [uint64]0x8e16368
@@ -489,6 +584,14 @@ function Get-MissingOffsets {
         'Instance.ClassDescriptor', 'Instance.ClassName',
         'Instance.Name', 'Misc.StringLength', 'Player.LocalPlayer'
     )
+
+    if (-not $NoOverlay) {
+        $required += @(
+            'Player.ModelInstance', 'BasePart.Primitive', 'Primitive.Position',
+            'VisualEngine.Pointer', 'VisualEngine.ViewMatrix'
+        )
+    }
+
     $missing = New-Object System.Collections.Generic.List[string]
     foreach ($key in $required) {
         if (-not [RbxMem.Rbx]::HasOffset($key)) { $missing.Add($key) }
@@ -510,6 +613,10 @@ function Resolve-Offsets {
     } catch { }
     return [pscustomobject]@{ Table = $embeddedOffsets; Version = $null; Source = 'embedded'; VersionOk = $false }
 }
+
+# =============================================================================================
+# 4. Client helpers
+# =============================================================================================
 
 function Get-RobloxPath {
     param($Process)
@@ -622,6 +729,148 @@ function Get-PlayerCount {
     return $count
 }
 
+# =============================================================================================
+# 5. Overlay System
+# =============================================================================================
+
+$overlayInitialized = $false
+$window = $null
+$canvas = $null
+$playerEllipses = @{}
+
+function Initialize-Overlay {
+    param($Process)
+    if ($overlayInitialized) { return $true }
+    
+    try {
+        Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+        
+        $xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="RobloxOverlay" 
+        WindowStyle="None" 
+        AllowsTransparency="True" 
+        Background="Transparent" 
+        Topmost="True" 
+        ShowInTaskbar="False"
+        IsHitTestVisible="False">
+    <Canvas Name="OverlayCanvas" />
+</Window>
+"@
+        $reader = (New-Object System.Xml.XmlNodeReader ([xml]$xaml))
+        $script:window = [Windows.Markup.XamlReader]::Load($reader)
+        $script:canvas = $window.FindName("OverlayCanvas")
+        
+        $rect = New-Object Win32Helper+RECT
+        [Win32Helper]::GetWindowRect($Process.MainWindowHandle, [ref]$rect) | Out-Null
+        $window.Left = $rect.Left
+        $window.Top = $rect.Top
+        $window.Width = $rect.Right - $rect.Left
+        $window.Height = $rect.Bottom - $rect.Top
+        
+        $window.Show()
+        $script:overlayInitialized = $true
+        return $true
+    } catch {
+        Write-Host "[!] Failed to initialize overlay: $($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    }
+}
+
+function Update-Overlay {
+    param($Connection, $Game)
+    
+    if (-not $overlayInitialized -or -not $window) { return }
+    
+    # Keep window sized/positioned correctly in case Roblox resizes/moves
+    $rect = New-Object Win32Helper+RECT
+    if ([Win32Helper]::GetWindowRect($process.MainWindowHandle, [ref]$rect)) {
+        $window.Left = $rect.Left
+        $window.Top = $rect.Top
+        $window.Width = $rect.Right - $rect.Left
+        $window.Height = $rect.Bottom - $rect.Top
+    }
+
+    $handle = $Connection.Handle
+    $visualEnginePtr = [RbxMem.Rbx]::OffsetOf('VisualEngine.Pointer')
+    $viewMatrixOffset = [RbxMem.Rbx]::OffsetOf('VisualEngine.ViewMatrix')
+    
+    $viewMatrixAddr = 0
+    if ($visualEnginePtr -gt 0) {
+        $vePtr = [RbxMem.Mem]::U64($handle, [uint64]$Connection.BaseAddress + $visualEnginePtr)
+        if ($vePtr -gt 0) {
+            $viewMatrixAddr = $vePtr + $viewMatrixOffset
+        }
+    }
+
+    $activePlayers = @{}
+    
+    if ($viewMatrixAddr -gt 0 -and $Game -and $Game.Players -gt 0) {
+        $children = [RbxMem.Rbx]::Children($handle, $Game.Players)
+        foreach ($child in $children) {
+            if ([RbxMem.Rbx]::ReadClass($handle, $child) -eq 'Player') {
+                $name = [RbxMem.Rbx]::ReadName($handle, $child)
+                
+                # Skip yourself
+                if ($name -eq $Game.LocalName) { continue }
+                
+                $modelInstance = [RbxMem.Mem]::U64($handle, $child + [RbxMem.Rbx]::OffsetOf('Player.ModelInstance'))
+                if ($modelInstance -eq 0) { continue }
+                
+                $rootPos = [RbxMem.Rbx]::GetRootPosition($handle, $modelInstance)
+                if ($null -eq $rootPos) { continue }
+                
+                # Offset Y slightly to render "below feet" (-2.5 studs)
+                $rootPos[1] = $rootPos[1] - 2.5
+                
+                $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $viewMatrixAddr, $rootPos, $window.Width, $window.Height)
+                if ($null -ne $screenPos -and $screenPos[0] -ge 0 -and $screenPos[0] -le $window.Width -and $screenPos[1] -ge 0 -and $screenPos[1] -le $window.Height) {
+                    $activePlayers[$name] = $screenPos
+                }
+            }
+        }
+    }
+    
+    # Remove ellipses for players no longer visible or disconnected
+    $existingNames = @($script:playerEllipses.Keys)
+    foreach ($name in $existingNames) {
+        if (-not $activePlayers.ContainsKey($name)) {
+            $ellipse = $script:playerEllipses[$name]
+            $canvas.Children.Remove($ellipse)
+            $script:playerEllipses.Remove($name)
+        }
+    }
+    
+    # Add or update ellipses for active players
+    foreach ($name in $activePlayers.Keys) {
+        $pos = $activePlayers[$name]
+        $x = $pos[0] - 5  # Center the 10px circle
+        $y = $pos[1] - 5
+        
+        if ($script:playerEllipses.ContainsKey($name)) {
+            $ellipse = $script:playerEllipses[$name]
+            [System.Windows.Controls.Canvas]::SetLeft($ellipse, $x)
+            [System.Windows.Controls.Canvas]::SetTop($ellipse, $y)
+        } else {
+            $ellipse = New-Object System.Windows.Shapes.Ellipse
+            $ellipse.Width = 10
+            $ellipse.Height = 10
+            $ellipse.Fill = [System.Windows.Media.Brushes]::White
+            $ellipse.Stroke = [System.Windows.Media.Brushes]::Black
+            $ellipse.StrokeThickness = 1
+            [System.Windows.Controls.Canvas]::SetLeft($ellipse, $x)
+            [System.Windows.Controls.Canvas]::SetTop($ellipse, $y)
+            $canvas.Children.Add($ellipse)
+            $script:playerEllipses[$name] = $ellipse
+        }
+    }
+}
+
+# =============================================================================================
+# 6. Loop: attach, count players, sample CPU, update overlay
+# =============================================================================================
+
 $connection = $null
 $game = $null
 $gameAnnounced = $false
@@ -668,6 +917,9 @@ while ($true) {
             $game = $null
             $gameAnnounced = $false
             $connection = Connect-Roblox -Process $process
+            
+            # Initialize overlay once we have a valid connection
+            if (-not $NoOverlay) { Initialize-Overlay -Process $process }
         }
 
         if (-not (Test-Game -Connection $connection -Game $game)) {
@@ -694,6 +946,16 @@ while ($true) {
         $gameAnnounced = $false
     }
 
+    # ---- Overlay Update ----
+    if (-not $NoOverlay -and $connection -and $game -and $overlayInitialized) {
+        try {
+            Update-Overlay -Connection $connection -Game $game
+        } catch {
+            # Silently fail overlay update to prevent crashing the main monitor loop
+        }
+    }
+
+    # ---- CPU sample, with the player count echoed after it ----
     try {
         if (($now - $lastConsole).TotalMilliseconds -ge $IntervalMs) {
             $cpu = ($process | Measure-Object -Property CPU -Sum).Sum
@@ -716,4 +978,6 @@ while ($true) {
 }
 
 if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
+if ($window) { $window.Close() }
+
 Write-Log ("[*] stopped after {0:N0}s as requested" -f ((Get-Date) - $started).TotalSeconds) 'Cyan'
