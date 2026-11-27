@@ -493,16 +493,37 @@ function Get-MissingOffsets {
     return $missing
 }
 
+# FIXED: Merges web offsets with embedded offsets so missing web keys fall back to embedded values
 function Resolve-Offsets {
     param([string]$LocalVersion)
+    $table = @{}
+    foreach ($k in $embeddedOffsets.Keys) { $table[$k] = $embeddedOffsets[$k] }
+    
+    $source = 'embedded'
     try {
         $request = @{ Uri = $OffsetsUrl; TimeoutSec = 10; ErrorAction = 'Stop' }
         if ($PSVersionTable.PSVersion.Major -lt 6) { $request['UseBasicParsing'] = $true }
         $response = Invoke-WebRequest @request
         $text = if ($response -is [string]) { $response } else { [string]$response.Content }
-        return [pscustomobject]@{ Table = (Get-OffsetTable -Text $text); Source = 'web' }
+        $webTable = Get-OffsetTable -Text $text
+        
+        # Merge web offsets over embedded
+        foreach ($k in $webTable.Keys) { $table[$k] = $webTable[$k] }
+        
+        # Handle common unprefixed keys from web dumps
+        if ($webTable.ContainsKey('CFrame') -and -not $table.ContainsKey('BasePart.CFrame')) {
+            $table['BasePart.CFrame'] = $webTable['CFrame']
+        }
+        if ($webTable.ContainsKey('viewmatrix')) {
+            $table['VisualEngine.ViewMatrix'] = $webTable['viewmatrix']
+        } elseif ($webTable.ContainsKey('ViewMatrix')) {
+            $table['VisualEngine.ViewMatrix'] = $webTable['ViewMatrix']
+        }
+        
+        $source = 'web'
     } catch { }
-    return [pscustomobject]@{ Table = $embeddedOffsets; Source = 'embedded' }
+    
+    return [pscustomobject]@{ Table = $table; Source = $source }
 }
 
 # =============================================================================================
