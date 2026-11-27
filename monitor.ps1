@@ -1,55 +1,43 @@
 <#
-    monitor.ps1 - Roblox CPU meter, live player counter and character overlay.
+    monitor.ps1 - console-only Roblox monitor: CPU + live player count.
+    No overlay, no ESP, nothing drawn on screen.
 
-    Console, every sample line:
-        16:31:02   CPU   3.4%   |   players: 18   |   esp: 17
+    It cannot close on you when something goes wrong:
 
-    On screen: a click-through marker is drawn on every other player's character, with their
-    name directly below it (and their world position under the name).
-
-    Rules it follows:
-      * Only living characters are drawn: Humanoid.Health must be > 0. A dead character (or a
-        corpse still lying in the workspace) is hidden immediately.
-      * Death and respawn both change the character model pointer, so the cache re-resolves the
-        new Humanoid / HumanoidRootPart on respawn and the name is drawn again under the new body.
-
-    How it works (same method as Roblox's own external monitoring tool):
-      * No administrator, no SeDebugPrivilege, no injection. The client runs in your own security
-        context at the same integrity level, so its DACL grants VM read/write. Do NOT run this
-        elevated - an elevated token is filtered and the target may then deny it.
-      * Module base from a Toolhelp32 module snapshot, with a PEB -> Ldr fallback.
-      * Data: base + FakeDataModel.Pointer -> FakeDataModel.RealDataModel -> DataModel ->
-        Players -> Player.ModelInstance -> HumanoidRootPart -> BasePart.Primitive ->
-        Primitive.Position. Screen space comes from VisualEngine.ViewMatrix with the same
-        clip-space math as the reference tool (WorldToViewport).
-      * The overlay is a layered, transparent, click-through WinForms window that follows the
-        client rectangle. It never takes focus and is hidden while Roblox is not the foreground
-        application.
-
-    Requirements: 64-bit Windows PowerShell (5.1 recommended - it is STA, which is what WinForms
-    wants). Offsets are fetched from https://offsets.imtheo.lol/offsets.hpp, cached in %TEMP%,
-    compared against the installed client version, with built-in values as the offline fallback.
+      * The script runs the monitor as a child process and watches it from this window.
+      * If that child ever disappears - exception, crash, silent termination, anything -
+        this window stays open, prints the exit code, the meaning of that code and the
+        last lines of the log, and waits for you to press Enter.
+      * A script-level trap prints any normal error the same way instead of letting the
+        window vanish.
 
     Usage:
-        powershell -ep bypass -File .\monitor.ps1
-        powershell -ep bypass -File .\monitor.ps1 -IntervalMs 1000
-        powershell -ep bypass -File .\monitor.ps1 -NoEsp          # console only
-        powershell -ep bypass -File .\monitor.ps1 -Seconds 30     # stop after 30 s
+        powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1
+        powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1 -NoWatchdog
+        powershell -NoProfile -ExecutionPolicy Bypass -File .\monitor.ps1 -Seconds 30 -Trace
+
+    Options:
+        -IntervalMs   how often the CPU line prints (default 1000)
+        -NoWatchdog   run the loop in this process instead of a watched child
+        -Trace        stamp every loop stage to %TEMP%\rbxmonitor-trace.txt
+        -Seconds      stop by itself after N seconds (0 = run until Ctrl+C)
 #>
 
 [CmdletBinding()]
 param(
     [string]$ProcessName = 'RobloxPlayerBeta',
-    [int]$IntervalMs = 500,
+    [int]$IntervalMs = 1000,
     [string]$OffsetsUrl = 'https://offsets.imtheo.lol/offsets.hpp',
-    [Switch]$NoEsp,
     [int]$Seconds = 0,
+    [Switch]$Child,
+    [Switch]$NoWatchdog,
     [Switch]$Trace
 )
 
 $ErrorActionPreference = 'Stop'
 
-$logPath = Join-Path ([System.IO.Path]::GetTempPath()) 'rbxmonitor.log'
+$logPath   = Join-Path ([System.IO.Path]::GetTempPath()) 'rbxmonitor.log'
+$tracePath = Join-Path ([System.IO.Path]::GetTempPath()) 'rbxmonitor-trace.txt'
 
 function Write-Log {
     param([string]$Text, [string]$Colour = 'Gray')
@@ -58,10 +46,6 @@ function Write-Log {
     try { Add-Content -LiteralPath $logPath -Value ("{0:yyyy-MM-dd HH:mm:ss}  {1}" -f (Get-Date), $Text) -ErrorAction Stop } catch { }
 }
 
-$tracePath = Join-Path ([System.IO.Path]::GetTempPath()) 'rbxmonitor-trace.txt'
-
-# Opt-in phase heartbeat: with -Trace, every loop stage is stamped to a file, so if the
-# process ever disappears the last line says exactly which stage it was in.
 function Trace-Phase {
     param([string]$Phase)
 
@@ -69,21 +53,119 @@ function Trace-Phase {
     try { [System.IO.File]::AppendAllText($tracePath, ("{0:HH:mm:ss.fff}  {1}{2}" -f (Get-Date), $Phase, [Environment]::NewLine)) } catch { }
 }
 
-# Whatever would otherwise kill the host silently gets printed, logged, and left on screen.
+# Turns an exit code into a sentence a human can act on.
+function Get-ExitMeaning {
+    param($Code)
+
+    if ($null -eq $Code -or $Code -eq '') { return 'the process ended without reporting a code (killed, or the host was torn down)' }
+
+    switch ([uint32]$Code) {
+        0x00000000 { return 'clean exit - the monitor loop ended by itself' }
+        0x00000001 { return 'the script stopped itself - the reason is in the log below' }
+        0xC000013A { return 'console closed / Ctrl+C / Ctrl+Break' }
+        0xC0000005 { return 'ACCESS VIOLATION - native crash' }
+        0xC0000409 { return 'FAIL-FAST / stack buffer overrun - native crash' }
+        0xC00000FD { return 'STACK OVERFLOW - native crash' }
+        0xFFFFFFFF { return 'killed by another process (TerminateProcess)' }
+        default    { return 'see the code above' }
+    }
+}
+
+# Prints the problem and keeps the window on screen.
+function Hold-Open {
+    param([string]$Title, [string]$Details = '', [string]$Colour = 'Red')
+
+    Write-Host ''
+    Write-Host '==================================================================' -ForegroundColor $Colour
+    Write-Host $Title -ForegroundColor $Colour
+    Write-Host '==================================================================' -ForegroundColor $Colour
+    if ($Details) { Write-Host $Details }
+
+    try {
+        if (Test-Path -LiteralPath $logPath) {
+            Write-Host ''
+            Write-Host ('--- last lines of {0} ---' -f $logPath) -ForegroundColor DarkGray
+            Get-Content -LiteralPath $logPath | Select-Object -Last 12
+        }
+    } catch { }
+
+    Write-Host ''
+    Write-Host ("log file: {0}" -f $logPath) -ForegroundColor Yellow
+    if (-not [Console]::IsInputRedirected) {
+        try { [void](Read-Host 'Press Enter to close') } catch { }
+    }
+}
+
+# Whatever would otherwise kill the host silently gets printed, logged and left on screen.
 trap {
     $detail = ("[!] FATAL {0}`n{1}" -f $_.Exception.Message, $_.ScriptStackTrace)
     try { Add-Content -LiteralPath $logPath -Value $detail -ErrorAction Stop } catch { }
-    Write-Host $detail -ForegroundColor Red
-    Write-Host ("    log: {0}" -f $logPath) -ForegroundColor Yellow
-    if (-not [Console]::IsInputRedirected) { [void](Read-Host 'Press Enter to close') }
+    Hold-Open '[!] the monitor failed' $detail
     exit 1
 }
 
 if (-not [Environment]::Is64BitProcess) {
-    Write-Host '[!] This must run in 64-bit PowerShell: a 32-bit host cannot hold Roblox 64-bit addresses.' -ForegroundColor Red
-    Write-Host '    Use C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe (never SysWOW64), then run again.' -ForegroundColor Yellow
-    if (-not [Console]::IsInputRedirected) { [void](Read-Host 'Press Enter to close') }
+    Hold-Open '[!] wrong PowerShell host' @'
+This must run in 64-bit PowerShell: a 32-bit host cannot hold Roblox 64-bit addresses.
+Use C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe (never SysWOW64), then run again.
+'@
     exit 1
+}
+
+# =============================================================================================
+# 0. Watchdog: this window survives whatever happens to the monitor process
+# =============================================================================================
+
+function Invoke-Watchdog {
+    $exe = (Get-Process -Id $PID).Path
+    if (-not $exe) { $exe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" }
+
+    $childArgs = @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass',
+        '-File', $PSCommandPath,
+        '-Child',
+        '-ProcessName', $ProcessName,
+        '-IntervalMs', $IntervalMs,
+        '-OffsetsUrl', $OffsetsUrl
+    )
+    if ($Trace) { $childArgs += '-Trace' }
+
+    Write-Host '[*] starting the monitor as a watched child process - this window stays open.' -ForegroundColor Cyan
+    Write-Host ("[*] log: {0}" -f $logPath) -ForegroundColor DarkGray
+
+    $child = Start-Process -FilePath $exe -ArgumentList $childArgs -NoNewWindow -PassThru
+
+    try { $child.WaitForExit() } catch { }
+    $child.Refresh()
+
+    $code = $null
+    try { if ($child.HasExited) { $code = $child.ExitCode } } catch { }
+    $meaning = Get-ExitMeaning $code
+
+    $title = if ($null -eq $code -or $code -eq '') {
+        '[!] the monitor process disappeared without a code'
+    } else {
+        ('[!] the monitor process ended: exit code {0} (0x{1:X8}) - {2}' -f $code, [uint32]$code, $meaning)
+    }
+
+    $extra = @'
+The monitor never asks to exit, so this was not a normal stop. The exit code above
+says what happened; if it is 0 or missing, the process was terminated from outside
+and the last log lines below are the only evidence left.
+
+This window stays open on purpose - press Enter when you have read it.
+'@
+    Hold-Open $title $extra
+}
+
+if (-not $Child -and -not $NoWatchdog) {
+    if ([string]::IsNullOrEmpty($PSCommandPath) -or -not (Test-Path -LiteralPath $PSCommandPath)) {
+        Write-Log '[i] started from a pipe, so the watchdog cannot re-launch this file - running in-process (errors still hold the window open).' 'DarkYellow'
+        Write-Log '[i] save the file and run it with -File for the full never-close behaviour.' 'DarkYellow'
+    } else {
+        Invoke-Watchdog
+        exit
+    }
 }
 
 # =============================================================================================
@@ -432,231 +514,9 @@ namespace RbxMem
     }
 }
 '@
-
 if (-not ([System.Management.Automation.PSTypeName]'RbxMem.Mem').Type) {
     Add-Type -TypeDefinition $engineSource -Language CSharp -ErrorAction Stop
 }
-
-# =============================================================================================
-# 2. Overlay (layered, click-through, transparent WinForms window)
-# =============================================================================================
-
-$overlaySource = @'
-using System;
-using System.Collections.Generic;
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Text;
-using System.Runtime.InteropServices;
-using System.Windows.Forms;
-
-namespace RbxOverlay
-{
-    public class Marker
-    {
-        public string Name = "";
-        public float X;
-        public float Y;
-        public float Z;
-        public float Health;
-    }
-
-    public static class Win32
-    {
-        public struct RECT { public int Left, Top, Right, Bottom; }
-        public struct POINT { public int X, Y; }
-
-        [DllImport("user32.dll")]
-        public static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
-
-        [DllImport("user32.dll")]
-        public static extern bool ClientToScreen(IntPtr hWnd, ref POINT point);
-
-        [DllImport("user32.dll")]
-        public static extern IntPtr GetForegroundWindow();
-
-        [DllImport("user32.dll")]
-        public static extern int GetWindowThreadProcessId(IntPtr hWnd, out int processId);
-
-        // Client area of a window, already translated to screen coordinates.
-        public static Rectangle ClientRectangle(IntPtr hWnd)
-        {
-            RECT rect;
-            if (!GetClientRect(hWnd, out rect)) return Rectangle.Empty;
-
-            POINT point = new POINT();
-            if (!ClientToScreen(hWnd, ref point)) return Rectangle.Empty;
-
-            int width = rect.Right - rect.Left;
-            int height = rect.Bottom - rect.Top;
-            if (width <= 0 || height <= 0) return Rectangle.Empty;
-
-            return new Rectangle(point.X, point.Y, width, height);
-        }
-
-        public static int ForegroundProcessId()
-        {
-            IntPtr hwnd = GetForegroundWindow();
-            if (hwnd == IntPtr.Zero) return 0;
-
-            int processId;
-            GetWindowThreadProcessId(hwnd, out processId);
-            return processId;
-        }
-    }
-
-    public class Overlay : Form
-    {
-        private const int WS_EX_LAYERED = 0x00080000;
-        private const int WS_EX_TRANSPARENT = 0x00000020;
-        private const int WS_EX_TOOLWINDOW = 0x00000080;
-        private const int WS_EX_NOACTIVATE = 0x08000000;
-
-        private static readonly Color KeyColour = Color.FromArgb(255, 0, 255);
-
-        private readonly Font nameFont = new Font("Segoe UI", 11f, FontStyle.Bold, GraphicsUnit.Point);
-        private readonly Font positionFont = new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point);
-        private readonly Brush dotBrush = new SolidBrush(Color.FromArgb(235, 255, 64, 64));
-        private readonly Pen dotPen = new Pen(Color.FromArgb(255, 0, 0, 0), 1.6f);
-
-        public float[] Matrix;
-        public Marker[] Markers;
-
-        public Overlay()
-        {
-            FormBorderStyle = FormBorderStyle.None;
-            StartPosition = FormStartPosition.Manual;
-            ShowInTaskbar = false;
-            TopMost = true;
-            MinimizeBox = false;
-            MaximizeBox = false;
-            BackColor = KeyColour;
-            TransparencyKey = KeyColour;
-
-            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
-        }
-
-        protected override CreateParams CreateParams
-        {
-            get
-            {
-                CreateParams cp = base.CreateParams;
-                cp.ExStyle |= WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-                return cp;
-            }
-        }
-
-        // Never steal focus from the game.
-        protected override bool ShowWithoutActivation
-        {
-            get { return true; }
-        }
-
-        public void SetFrame(float[] matrix, Marker[] markers)
-        {
-            Matrix = matrix;
-            Markers = markers;
-        }
-
-        // Set when a paint throws, so a drawing problem can never kill the host process.
-        public static string LastError = "";
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            try
-            {
-            base.OnPaint(e);
-
-            float[] matrix = Matrix;
-            Marker[] markers = Markers;
-            if (matrix == null || markers == null || matrix.Length < 16) return;
-
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-
-            float width = ClientSize.Width;
-            float height = ClientSize.Height;
-            List<RectangleF> used = new List<RectangleF>();
-
-            for (int i = 0; i < markers.Length; i++)
-            {
-                Marker marker = markers[i];
-                if (marker == null) continue;
-
-                float sx, sy;
-                if (!Project(matrix, marker, width, height, out sx, out sy)) continue;
-                if (sx < -80f || sy < -80f || sx > width + 80f || sy > height + 80f) continue;
-
-                // Marker on the character.
-                g.FillEllipse(dotBrush, sx - 4f, sy - 4f, 8f, 8f);
-                g.DrawEllipse(dotPen, sx - 4f, sy - 4f, 8f, 8f);
-
-                // Name below the body, pushed down when another label already occupies the spot.
-                SizeF nameSize = g.MeasureString(marker.Name, nameFont);
-                float nameX = sx - nameSize.Width / 2f;
-                float nameY = sy + 10f;
-
-                RectangleF label = new RectangleF(nameX, nameY, nameSize.Width, nameSize.Height + positionFont.Height);
-                for (int attempt = 0; attempt < 8; attempt++)
-                {
-                    bool clash = false;
-                    for (int u = 0; u < used.Count; u++)
-                    {
-                        if (used[u].IntersectsWith(label)) { clash = true; break; }
-                    }
-                    if (!clash) break;
-
-                    label.Y += label.Height + 2f;
-                    nameY = label.Y;
-                }
-                used.Add(label);
-
-                DrawOutlinedText(g, marker.Name, nameFont, nameX, nameY, Color.White);
-
-                // World position under the name.
-                string position = string.Format("{0:0}, {1:0}, {2:0}", marker.X, marker.Y, marker.Z);
-                SizeF positionSize = g.MeasureString(position, positionFont);
-                DrawOutlinedText(g, position, positionFont, sx - positionSize.Width / 2f, nameY + nameSize.Height - 3f, Color.FromArgb(214, 214, 214));
-            }
-            }
-            catch (Exception ex)
-            {
-                LastError = ex.GetType().Name + ": " + ex.Message;
-            }
-        }
-
-        private void DrawOutlinedText(Graphics g, string text, Font font, float x, float y, Color colour)
-        {
-            using (Brush shadow = new SolidBrush(Color.Black))
-            using (Brush fill = new SolidBrush(colour))
-            {
-                g.DrawString(text, font, shadow, x - 1f, y);
-                g.DrawString(text, font, shadow, x + 1f, y);
-                g.DrawString(text, font, shadow, x, y - 1f);
-                g.DrawString(text, font, shadow, x, y + 1f);
-                g.DrawString(text, font, fill, x, y);
-            }
-        }
-
-        private bool Project(float[] matrix, Marker marker, float width, float height, out float screenX, out float screenY)
-        {
-            screenX = 0f;
-            screenY = 0f;
-
-            float w = marker.X * matrix[12] + marker.Y * matrix[13] + marker.Z * matrix[14] + matrix[15];
-            if (w < 0.1f) return false;
-
-            float x = marker.X * matrix[0] + marker.Y * matrix[1] + marker.Z * matrix[2] + matrix[3];
-            float y = marker.X * matrix[4] + marker.Y * matrix[5] + marker.Z * matrix[6] + matrix[7];
-
-            screenX = width / 2f * (x / w) + width / 2f;
-            screenY = -(height / 2f) * (y / w) + height / 2f;
-            return true;
-        }
-    }
-}
-'@
 
 # =============================================================================================
 # 3. Offsets
@@ -959,114 +819,8 @@ function Get-PlayerCount {
 
 # One overlay frame: view matrix plus one marker per living character. Character pointers are
 # cached per player and re-resolved whenever the model changes (death, respawn, rejoin).
-function Update-EspFrame {
-    param($Connection, $Game, $Cache)
-
-    $handle = $Connection.Handle
-
-    $visualEngine = [RbxMem.Mem]::U64($handle, [uint64]$Connection.BaseAddress + [RbxMem.Rbx]::OffsetOf('VisualEngine.Pointer'))
-    if ($visualEngine -eq 0) { return $null }
-
-    $raw = [RbxMem.Mem]::Bytes($handle, $visualEngine + [RbxMem.Rbx]::OffsetOf('VisualEngine.ViewMatrix'), 64)
-    if (-not $raw) { return $null }
-
-    $matrix = New-Object 'single[]' 16
-    for ($i = 0; $i -lt 16; $i++) { $matrix[$i] = [BitConverter]::ToSingle($raw, $i * 4) }
-
-    $markers = New-Object 'System.Collections.Generic.List[RbxOverlay.Marker]'
-
-    foreach ($player in [RbxMem.Rbx]::Children($handle, $Game.Players)) {
-        if ([RbxMem.Rbx]::ReadClass($handle, $player) -ne 'Player') { continue }
-        if ($player -eq $Game.LocalPlayer) { continue }
-
-        $key = [string]$player
-        $model = [RbxMem.Mem]::U64($handle, $player + [RbxMem.Rbx]::OffsetOf('Player.ModelInstance'))
-
-        if ($model -eq 0) {
-            [void]$Cache.Remove($key)
-            continue
-        }
-
-        $entry = $Cache[$key]
-
-        # New model pointer = new character (spawn or respawn): rebuild the body data.
-        if (-not $entry -or $entry.Char -ne $model -or $entry.Prim -eq 0) {
-            $root = [RbxMem.Rbx]::FindChild($handle, $model, 'HumanoidRootPart')
-            if ($root -eq 0) {
-                [void]$Cache.Remove($key)
-                continue
-            }
-
-            $humanoid = [RbxMem.Rbx]::FindChildByClass($handle, $model, 'Humanoid')
-            $entry = @{
-                Char     = $model
-                Root     = $root
-                Humanoid = $humanoid
-                Prim     = [RbxMem.Mem]::U64($handle, $root + [RbxMem.Rbx]::OffsetOf('BasePart.Primitive'))
-                Name     = $(if ($null -ne ($n = [RbxMem.Rbx]::ReadName($handle, $player))) { $n } else { '?' })
-            }
-            $Cache[$key] = $entry
-        }
-
-        if ($entry.Prim -eq 0) { continue }
-
-        # Dead characters are hidden; respawned ones come back with a fresh entry.
-        if ($entry.Humanoid -eq 0) { continue }
-        $health = [RbxMem.Mem]::F32($handle, $entry.Humanoid + [RbxMem.Rbx]::OffsetOf('Humanoid.Health'))
-        if (-not ($health -gt 0) -or [Single]::IsNaN($health)) { continue }
-
-        $positionBytes = [RbxMem.Mem]::Bytes($handle, $entry.Prim + [RbxMem.Rbx]::OffsetOf('Primitive.Position'), 12)
-        if (-not $positionBytes) { continue }
-
-        $marker = New-Object RbxOverlay.Marker
-        $marker.Name = $entry.Name
-        $marker.X = [BitConverter]::ToSingle($positionBytes, 0)
-        $marker.Y = [BitConverter]::ToSingle($positionBytes, 4)
-        $marker.Z = [BitConverter]::ToSingle($positionBytes, 8)
-        $marker.Health = $health
-        $markers.Add($marker)
-    }
-
-    return [pscustomobject]@{ Matrix = $matrix; Markers = $markers }
-}
-
 # =============================================================================================
-# 5. Overlay setup
-# =============================================================================================
-
-$overlay = $null
-
-if (-not $NoEsp) {
-    try {
-        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
-        Add-Type -AssemblyName System.Drawing -ErrorAction Stop
-
-        $references = @(
-            [System.Object].Assembly.Location,
-            [System.ComponentModel.Component].Assembly.Location,
-            [System.Drawing.Graphics].Assembly.Location,
-            [System.Windows.Forms.Form].Assembly.Location
-        )
-
-        if (-not ([System.Management.Automation.PSTypeName]'RbxOverlay.Overlay').Type) {
-            Add-Type -TypeDefinition $overlaySource -Language CSharp -ReferencedAssemblies $references -ErrorAction Stop
-        }
-
-        $overlay = New-Object RbxOverlay.Overlay
-        $overlay.Show()
-
-        if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
-            Write-Host '[i] not STA - if the overlay misbehaves, run Windows PowerShell (powershell.exe).' -ForegroundColor DarkGray
-        }
-        Write-Log '[+] overlay: click-through markers, name + position under each living character' 'Green'
-    } catch {
-        Write-Log ("[!] overlay unavailable: {0}" -f $_.Exception.Message) 'Yellow'
-        $overlay = $null
-    }
-}
-
-# =============================================================================================
-# 6. CPU + player + overlay loop
+# 5. Loop: attach, count players, sample CPU
 # =============================================================================================
 
 $connection = $null
@@ -1074,31 +828,26 @@ $game = $null
 $gameAnnounced = $false
 $lastSample = $null
 $lastNote = ''
+$lastReadError = ''
 $lastConsole = [datetime]::MinValue
-$characterCache = @{}
 $started = Get-Date
-$espCount = 0
-$lastPaintError = ''
-
-Write-Log ("[*] Watching {0} - Ctrl+C to stop   (log: {1})" -f $ProcessName, $logPath) 'Cyan'
 
 Trace-Phase 'start'
+Write-Log ("[*] Watching {0} - Ctrl+C to stop   (log: {1})" -f $ProcessName, $logPath) 'Cyan'
 
 while ($true) {
     Trace-Phase 'A-loop-top'
 
     if ($Seconds -gt 0 -and ((Get-Date) - $started).TotalSeconds -ge $Seconds) { break }
 
-    # Let the overlay paint.
-    if ($overlay) { [System.Windows.Forms.Application]::DoEvents() }
-    Trace-Phase 'B-after-doevents'
-
     $now = Get-Date
-    $process = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
+    Trace-Phase 'B-before-process-lookup'
+
+    $process = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue |
+        Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
     if (-not $process) {
         $process = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Select-Object -First 1
     }
-    Trace-Phase 'C-after-process-lookup'
 
     if (-not $process) {
         if ($connection) {
@@ -1106,39 +855,33 @@ while ($true) {
             $connection = $null
             $game = $null
             $gameAnnounced = $false
-            $characterCache.Clear()
         }
-        Trace-Phase 'Z-waiting-for-roblox'
-        if ($overlay) { $overlay.SetFrame($null, (New-Object 'RbxOverlay.Marker[]' 0)); $overlay.Invalidate() }
-        if ($overlay) { $overlay.Hide() }
-
         if ($lastNote -ne 'closed') {
             Write-Host '[.] Roblox is not running - waiting for it to start' -ForegroundColor Yellow
             $lastNote = 'closed'
         }
         $lastSample = $null
-        Start-Sleep -Milliseconds ([Math]::Max(150, $IntervalMs))
+        Start-Sleep -Milliseconds ([Math]::Max(250, $IntervalMs))
         continue
     }
     $lastNote = ''
 
-    # ---- attach, resolve, read players and markers ----
+    # ---- attach, resolve, read the player count ----
     $playerCount = $null
-    $frame = $null
     try {
         if (-not $connection -or $connection.Pid -ne $process.Id) {
             if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
             $connection = $null
             $game = $null
             $gameAnnounced = $false
-            $characterCache.Clear()
             $connection = Connect-Roblox -Process $process
         }
+
+        Trace-Phase 'C-attached'
 
         if (-not (Test-Game -Connection $connection -Game $game)) {
             $game = Resolve-Game -Connection $connection
             $gameAnnounced = $false
-            $characterCache.Clear()
         }
 
         if ($game) {
@@ -1148,93 +891,50 @@ while ($true) {
             }
 
             $playerCount = Get-PlayerCount -Connection $connection -Game $game
-            Trace-Phase 'C2-after-playercount'
-
-            if ($overlay) {
-                $frame = Update-EspFrame -Connection $connection -Game $game -Cache $characterCache
-                Trace-Phase 'C3-after-espframe'
-            }
         }
+        Trace-Phase 'D-after-playercount'
     } catch {
         $message = $_.Exception.Message
-        if ($message -ne $lastNote) {
+        if ($message -ne $lastReadError) {
             Write-Host ("[!] {0}" -f $message) -ForegroundColor Red
-            $lastNote = $message
+            $lastReadError = $message
         }
+        try { Add-Content -LiteralPath $logPath -Value ("{0:yyyy-MM-dd HH:mm:ss}  [!] {1}" -f (Get-Date), $message) -ErrorAction Stop } catch { }
         if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
         $connection = $null
         $game = $null
         $gameAnnounced = $false
-        $characterCache.Clear()
     }
-
-    Trace-Phase 'D-after-players-and-esp'
-
-    # ---- overlay: follow the client window, draw only while Roblox is focused ----
-    if ($overlay) {
-        try {
-        if ($frame -and $process.MainWindowHandle -ne [IntPtr]::Zero -and
-            [RbxOverlay.Win32]::ForegroundProcessId() -eq $process.Id) {
-
-            $rect = [RbxOverlay.Win32]::ClientRectangle($process.MainWindowHandle)
-            if ($rect.Width -gt 0 -and $overlay.Bounds -ne $rect) { $overlay.Bounds = $rect }
-            if (-not $overlay.Visible) { $overlay.Show() }
-
-            $overlay.SetFrame($frame.Matrix, $frame.Markers.ToArray())
-            $espCount = $frame.Markers.Count
-        } else {
-            $overlay.SetFrame($null, (New-Object 'RbxOverlay.Marker[]' 0))
-            $espCount = 0
-        }
-
-        $overlay.Invalidate()
-
-        $paintError = [RbxOverlay.Overlay]::LastError
-        if ($paintError -and $paintError -ne $lastPaintError) {
-            Write-Log ("[!] overlay paint error (markers kept: {0}): {1}" -f $espCount, $paintError) 'Red'
-            $lastPaintError = $paintError
-        }
-        } catch {
-            Write-Log ("[!] overlay update failed: {0}" -f $_.Exception.Message) 'Red'
-        }
-    }
-
-    Trace-Phase 'E-after-overlay-block'
 
     # ---- CPU sample, with the player count echoed after it ----
     try {
-    if (($now - $lastConsole).TotalMilliseconds -ge $IntervalMs) {
-        $cpu = ($process | Measure-Object -Property CPU -Sum).Sum
+        if (($now - $lastConsole).TotalMilliseconds -ge $IntervalMs) {
+            $cpu = ($process | Measure-Object -Property CPU -Sum).Sum
 
-        if ($null -ne $lastSample -and $lastSample.Pid -eq $process.Id) {
-            $seconds = ($now - $lastSample.Time).TotalSeconds
-            if ($seconds -gt 0) {
-                $percent = ($cpu - $lastSample.Cpu) / $seconds * 100 / [Environment]::ProcessorCount
-                $playersText = if ($null -ne $playerCount) { [string]$playerCount } else { '-' }
-
-                if ($overlay) {
-                    Write-Host ("{0:HH:mm:ss}   CPU {1,6:N1}%   |   players: {2}   |   esp: {3}" -f $now, $percent, $playersText, $espCount)
-                } else {
+            if ($null -ne $lastSample -and $lastSample.Pid -eq $process.Id) {
+                $elapsed = ($now - $lastSample.Time).TotalSeconds
+                if ($elapsed -gt 0) {
+                    $percent = ($cpu - $lastSample.Cpu) / $elapsed * 100 / [Environment]::ProcessorCount
+                    $playersText = if ($null -ne $playerCount) { [string]$playerCount } else { '-' }
                     Write-Host ("{0:HH:mm:ss}   CPU {1,6:N1}%   |   players: {2}" -f $now, $percent, $playersText)
+                    try {
+                        Add-Content -LiteralPath $logPath -Value ("{0:yyyy-MM-dd HH:mm:ss}   CPU {1,6:N1}%   |   players: {2}" -f $now, $percent, $playersText) -ErrorAction Stop
+                    } catch { }
                 }
             }
-        }
 
-        $lastSample = [pscustomobject]@{ Cpu = $cpu; Time = $now; Pid = $process.Id }
-        $lastConsole = $now
-    }
+            $lastSample = [pscustomobject]@{ Cpu = $cpu; Time = $now; Pid = $process.Id }
+            $lastConsole = $now
+        }
+        Trace-Phase 'E-after-cpu-line'
     } catch {
-        Write-Log ("[!] cpu sample failed: {0}" -f $_.Exception.Message) 'Red'
+        Write-Host ("[!] cpu sample failed: {0}" -f $_.Exception.Message) -ForegroundColor Red
     }
 
     Trace-Phase 'F-loop-end'
     Start-Sleep -Milliseconds 25
 }
 
-if ($overlay) {
-    $overlay.SetFrame($null, (New-Object 'RbxOverlay.Marker[]' 0))
-    $overlay.Hide()
-    $overlay.Dispose()
-}
-
 if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
+
+Write-Log ("[*] stopped after {0:N0}s as requested" -f ((Get-Date) - $started).TotalSeconds) 'Cyan'
