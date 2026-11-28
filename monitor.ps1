@@ -2,6 +2,7 @@
     monitor.ps1 - Roblox ESP overlay.
     imtheo offsets. Client-rect + DPI anchoring. Cached entities + per-frame minimal reads = near-zero lag.
     Distance-scaled dots.
+    Console hidden by default; all output goes to monitor.log. Use -ShowConsole for the old behavior.
 #>
 
 [CmdletBinding()]
@@ -12,15 +13,33 @@ param(
     [int]$Seconds = 0,
     [Switch]$Child,
     [Switch]$NoWatchdog,
-    [Switch]$NoOverlay
+    [Switch]$NoOverlay,
+    [Switch]$ShowConsole,
+    [string]$LogPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
 
+if (-not $LogPath) {
+    $logBase = if ($PSScriptRoot) { $PSScriptRoot } else { $env:TEMP }
+    $LogPath = Join-Path $logBase 'monitor.log'
+}
+
+$script:consoleHwnd = [IntPtr]::Zero
+$script:consoleWasVisible = $false
+$script:consoleHidden = $false
+$script:transcripting = $false
+
 function Write-Log { param([string]$Text, [string]$Colour = 'Gray') Write-Host $Text -ForegroundColor $Colour }
+
+function Add-LogLine {
+    param([string]$Text)
+    try { Add-Content -LiteralPath $LogPath -Value ("{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date), $Text) -Encoding UTF8 } catch { }
+}
 
 function Hold-Open {
     param([string]$Title, [string]$Details = '', [string]$Colour = 'Red')
+    if ($script:consoleHidden) { Add-LogLine "$Title $Details"; return }
     Write-Host ''; Write-Host '==================================================================' -ForegroundColor $Colour
     Write-Host $Title -ForegroundColor $Colour
     Write-Host '==================================================================' -ForegroundColor $Colour
@@ -29,29 +48,19 @@ function Hold-Open {
     if (-not [Console]::IsInputRedirected) { try { [void](Read-Host 'Press Enter to close') } catch { } }
 }
 
+function Restore-Console {
+    if ($script:consoleHidden -and $script:consoleWasVisible -and $script:consoleHwnd -ne [IntPtr]::Zero) {
+        try { [void][Win32Helper]::ShowWindow($script:consoleHwnd, [Win32Helper]::SW_SHOW) } catch { }
+    }
+}
+
 trap {
     Write-Host ''; Write-Host '[!] FATAL:' $_.Exception.Message -ForegroundColor Red
     Write-Host $_.ScriptStackTrace -ForegroundColor Yellow
     if ($window) { try { $window.Close() } catch { } }
+    if ($script:transcripting) { try { Stop-Transcript | Out-Null } catch { } }
+    Restore-Console
     exit 1
-}
-
-if (-not [Environment]::Is64BitProcess) { Hold-Open '[!] need 64-bit PowerShell'; exit 1 }
-
-function Invoke-Watchdog {
-    $exe = (Get-Process -Id $PID).Path
-    if (-not $exe) { $exe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" }
-    $childArgs = @('-NoProfile','-ExecutionPolicy','Bypass','-File',$PSCommandPath,'-Child',
-        '-ProcessName',$ProcessName,'-IntervalMs',$IntervalMs,'-OffsetsUrl',$OffsetsUrl)
-    Write-Host '[*] starting watched child.' -ForegroundColor Cyan
-    $child = Start-Process -FilePath $exe -ArgumentList $childArgs -NoNewWindow -PassThru
-    try { $child.WaitForExit() } catch { }
-    $code = $null; try { if ($child.HasExited) { $code = $child.ExitCode } } catch { }
-    Hold-Open "[!] ended: $code"
-}
-
-if (-not $Child -and -not $NoWatchdog) {
-    if (-not [string]::IsNullOrEmpty($PSCommandPath) -and (Test-Path -LiteralPath $PSCommandPath)) { Invoke-Watchdog; exit }
 }
 
 $win32Signature = @"
@@ -67,12 +76,64 @@ public class Win32Helper {
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     public const int GWL_EXSTYLE = -20;
     public const int WS_EX_TRANSPARENT = 0x00000020;
     public const int WS_EX_LAYERED = 0x00080000;
+    public const int SW_HIDE = 0;
+    public const int SW_SHOW = 5;
 }
 "@
 try { Add-Type -TypeDefinition $win32Signature -ErrorAction Stop } catch { throw }
+
+# ---- hide our console window as early as possible ----
+if (-not $ShowConsole) {
+    $script:consoleHwnd = [Win32Helper]::GetConsoleWindow()
+    if ($script:consoleHwnd -ne [IntPtr]::Zero) {
+        $script:consoleWasVisible = [Win32Helper]::IsWindowVisible($script:consoleHwnd)
+        [void][Win32Helper]::ShowWindow($script:consoleHwnd, [Win32Helper]::SW_HIDE)
+        $script:consoleHidden = $true
+    }
+}
+
+if (-not [Environment]::Is64BitProcess) { Hold-Open '[!] need 64-bit PowerShell'; Restore-Console; exit 1 }
+
+function Invoke-Watchdog {
+    $exe = (Get-Process -Id $PID).Path
+    if (-not $exe) { $exe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" }
+    $childArgs = @('-NoProfile','-ExecutionPolicy','Bypass','-File',('"{0}"' -f $PSCommandPath),'-Child',
+        '-ProcessName',$ProcessName,'-IntervalMs',$IntervalMs,'-OffsetsUrl',$OffsetsUrl,
+        '-LogPath',('"{0}"' -f $LogPath))
+    if ($Seconds -gt 0) { $childArgs += @('-Seconds',$Seconds) }
+    if ($NoOverlay)     { $childArgs += '-NoOverlay' }
+    if ($ShowConsole)   { $childArgs += '-ShowConsole' }
+    if ($ShowConsole) {
+        Write-Host '[*] starting watched child.' -ForegroundColor Cyan
+        $child = Start-Process -FilePath $exe -ArgumentList $childArgs -NoNewWindow -PassThru
+    } else {
+        Add-LogLine '[watchdog] starting watched child (hidden).'
+        $child = Start-Process -FilePath $exe -ArgumentList $childArgs -WindowStyle Hidden -PassThru
+    }
+    try { $child.WaitForExit() } catch { }
+    $code = $null; try { if ($child.HasExited) { $code = $child.ExitCode } } catch { }
+    Add-LogLine "[watchdog] child ended: $code"
+    if ($ShowConsole) { Hold-Open "[!] ended: $code" }
+}
+
+if (-not $Child -and -not $NoWatchdog) {
+    if (-not [string]::IsNullOrEmpty($PSCommandPath) -and (Test-Path -LiteralPath $PSCommandPath)) {
+        Invoke-Watchdog
+        Restore-Console
+        exit
+    }
+}
+
+# worker: keep all console output in a log file when running hidden
+if (-not $ShowConsole -and -not $script:transcripting) {
+    try { Start-Transcript -Path $LogPath -Append | Out-Null; $script:transcripting = $true } catch { }
+}
 
 $engineSource = @'
 using System;
@@ -445,3 +506,5 @@ while ($true) {
 if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
 if ($window) { $window.Close() }
 Write-Log ("[*] stopped after {0:N0}s" -f ((Get-Date)-$started).TotalSeconds) 'Cyan'
+if ($script:transcripting) { try { Stop-Transcript | Out-Null } catch { } }
+Restore-Console
