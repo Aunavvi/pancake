@@ -286,6 +286,7 @@ namespace RbxMem
             float[] vm = new float[16];
             Buffer.BlockCopy(vmBytes, 0, vm, 0, 64);
 
+            // Standard W2S calculation
             float w = vm[3] * worldPos[0] + vm[7] * worldPos[1] + vm[11] * worldPos[2] + vm[15];
             if (w < 0.01f) return null;
 
@@ -296,6 +297,16 @@ namespace RbxMem
                 (screenWidth / 2f) + (x * (screenWidth / 2f) / w),
                 (screenHeight / 2f) - (y * (screenHeight / 2f) / w)
             };
+        }
+        
+        // Helper to get raw matrix for debugging
+        public static float[] GetViewMatrix(IntPtr handle, ulong viewMatrixAddr)
+        {
+            byte[] vmBytes = Mem.Bytes(handle, viewMatrixAddr, 64);
+            if (vmBytes == null) return null;
+            float[] vm = new float[16];
+            Buffer.BlockCopy(vmBytes, 0, vm, 0, 64);
+            return vm;
         }
     }
 }
@@ -551,16 +562,33 @@ function Update-Overlay {
                 $rootPos[1] = $rootPos[1] - 2.5
                 
                 $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $viewMatrixAddr, $rootPos, $window.Width, $window.Height)
-                if ($null -ne $screenPos -and $screenPos[0] -ge 0 -and $screenPos[0] -le $window.Width -and $screenPos[1] -ge 0 -and $screenPos[1] -le $window.Height) {
-                    $activePlayers[$name] = $screenPos
-                    if (-not $script:espDebugPrinted) { Write-Host "[DEBUG] Found player $name at screen pos X:$([math]::Round($screenPos[0])), Y:$([math]::Round($screenPos[1]))" -ForegroundColor Green; $script:espDebugPrinted = $true }
+                
+                if ($null -ne $screenPos) {
+                    if (-not $script:espDebugPrinted) { 
+                        Write-Host "[DEBUG] W2S Success for $name: Screen X=$([math]::Round($screenPos[0])), Y=$([math]::Round($screenPos[1])) (Bounds: $($window.Width)x$($window.Height))" -ForegroundColor Green
+                        $script:espDebugPrinted = $true 
+                    }
+                    if ($screenPos[0] -ge 0 -and $screenPos[0] -le $window.Width -and $screenPos[1] -ge 0 -and $screenPos[1] -le $window.Height) {
+                        $activePlayers[$name] = $screenPos
+                    } else {
+                        if (-not $script:espDebugPrinted2) {
+                            Write-Host "[DEBUG] W2S returned out-of-bounds for $name: X=$([math]::Round($screenPos[0])), Y=$([math]::Round($screenPos[1]))" -ForegroundColor Yellow
+                            $script:espDebugPrinted2 = $true
+                        }
+                    }
                 } else {
-                    if (-not $script:espDebugPrinted) { Write-Host "[DEBUG] Player $name is off-screen or W2S failed" -ForegroundColor Yellow; $script:espDebugPrinted = $true }
+                    if (-not $script:espDebugPrinted3) { 
+                        Write-Host "[DEBUG] W2S returned NULL for $name (behind camera or invalid matrix)" -ForegroundColor Red
+                        $script:espDebugPrinted3 = $true 
+                    }
                 }
             }
         }
     } else {
-        if (-not $script:espDebugPrinted) { Write-Host "[DEBUG] ViewMatrixAddr is 0 or Game/Players is invalid" -ForegroundColor Red; $script:espDebugPrinted = $true }
+        if (-not $script:espDebugPrinted4) { 
+            Write-Host "[DEBUG] ViewMatrixAddr is 0 or Game/Players is invalid" -ForegroundColor Red
+            $script:espDebugPrinted4 = $true 
+        }
     }
     
     foreach ($name in @($script:playerEllipses.Keys)) {
@@ -622,7 +650,7 @@ while ($true) {
     try {
         if (-not $connection -or $connection.Pid -ne $process.Id) {
             if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
-            $connection = $null; $game = $null; $gameAnnounced = $false; $script:espDebugPrinted = $false
+            $connection = $null; $game = $null; $gameAnnounced = $false; $script:espDebugPrinted = $false; $script:espDebugPrinted2 = $false; $script:espDebugPrinted3 = $false; $script:espDebugPrinted4 = $false
             
             if (-not $connectFailed) {
                 $connection = Connect-Roblox -Process $process
@@ -650,7 +678,7 @@ while ($true) {
     } catch {
         Write-Host ("[!] {0}" -f $_.Exception.Message) -ForegroundColor Red
         if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
-        $connection = $null; $game = $null; $gameAnnounced = $false; $script:espDebugPrinted = $false
+        $connection = $null; $game = $null; $gameAnnounced = $false; $script:espDebugPrinted = $false; $script:espDebugPrinted2 = $false; $script:espDebugPrinted3 = $false; $script:espDebugPrinted4 = $false
         $connectFailed = $true
     }
 
