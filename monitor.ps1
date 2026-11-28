@@ -10,7 +10,7 @@
     - Added null-checks to prevent "null-valued expression" crashes.
     - Zero-trace cleanup: automatically deletes monitor.log and itself on exit.
     - EXPERIMENTAL: Clean, draggable Click GUI toggled via INSERT key with ESP dot toggle.
-      (Fixed taskbar flash AND ensured checkbox is fully clickable via WS_EX_NOACTIVATE)
+      (Fixed overlay zombie-state causing loading cursor & fixed dots not rendering)
 #>
 
 [CmdletBinding()]
@@ -80,6 +80,7 @@ function Invoke-Cleanup {
     if ($script:transcripting) { try { Stop-Transcript | Out-Null } catch { } }
     Restore-Console
     if ($script:menuWindow) { try { $script:menuWindow.Close() } catch { } }
+    if ($script:window) { try { $script:window.Close() } catch { } }
     # ZERO-TRACE CLEANUP: Delete log and script file to prevent garbage
     if ($LogPath -and (Test-Path -LiteralPath $LogPath)) { 
         try { Remove-Item -LiteralPath $LogPath -Force -ErrorAction SilentlyContinue } catch { } 
@@ -92,7 +93,7 @@ function Invoke-Cleanup {
 trap {
     Write-Host ''; Write-Host '[!] FATAL:' $_.Exception.Message -ForegroundColor Red
     Write-Host $_.ScriptStackTrace -ForegroundColor Yellow
-    if ($window) { try { $window.Close() } catch { } }
+    if ($script:window) { try { $script:window.Close() } catch { } }
     if ($script:menuWindow) { try { $script:menuWindow.Close() } catch { } }
     Invoke-Cleanup
     exit 1
@@ -118,11 +119,11 @@ public class Win32Helper {
     public const int GWL_EXSTYLE = -20;
     public const int WS_EX_TRANSPARENT = 0x00000020;
     public const int WS_EX_LAYERED = 0x00080000;
-    public const int WS_EX_NOACTIVATE = 0x08000000; // Allows clicks without stealing focus
+    public const int WS_EX_NOACTIVATE = 0x08000000;
     public const int SW_HIDE = 0;
     public const int SW_SHOW = 5;
-    public const int VK_OEM_6 = 0xDD; // the ] key on US layouts
-    public const int VK_INSERT = 0x2D; // Insert key
+    public const int VK_OEM_6 = 0xDD;
+    public const int VK_INSERT = 0x2D;
 }
 "@
 try { Add-Type -TypeDefinition $win32Signature -ErrorAction Stop } catch { throw }
@@ -389,7 +390,7 @@ function Rebuild-PlayerCache {
     return @{ Entities=$list; Count=$count }
 }
 
-$overlayInitialized=$false; $window=$null; $canvas=$null; $playerEllipses=@{}
+$overlayInitialized=$false; $script:window=$null; $script:canvas=$null; $playerEllipses=@{}
 
 $dotMinSize = 6.0
 $dotMaxSize = 14.0
@@ -397,6 +398,7 @@ $dotScale   = 120.0
 
 function Sync-OverlayGeometry {
     param($hwnd)
+    if (-not $script:window) { return }
     $cr = New-Object Win32Helper+RECT
     if (-not [Win32Helper]::GetClientRect($hwnd, [ref]$cr)) { return }
     $pt = New-Object Win32Helper+POINT
@@ -405,8 +407,8 @@ function Sync-OverlayGeometry {
     $scale = $dpi / 96.0
     $w = ($cr.Right - $cr.Left) / $scale; $h = ($cr.Bottom - $cr.Top) / $scale
     if ($w -lt 50 -or $h -lt 50) { return }
-    $window.Left = $pt.X / $scale; $window.Top = $pt.Y / $scale
-    $window.Width = $w; $window.Height = $h
+    $script:window.Left = $pt.X / $scale; $script:window.Top = $pt.Y / $scale
+    $script:window.Width = $w; $script:window.Height = $h
 }
 
 function Initialize-Overlay {
@@ -428,16 +430,36 @@ function Initialize-Overlay {
         
         if (-not $script:window) { throw "WPF Window failed to initialize (null). Ensure PowerShell is running in STA mode." }
         
-        $script:canvas=$window.FindName("OverlayCanvas")
-        Sync-OverlayGeometry -hwnd $Process.MainWindowHandle
-        $window.Show()
-        $helper=New-Object System.Windows.Interop.WindowInteropHelper($window)
-        $hwnd=$helper.Handle
-        $ex=[Win32Helper]::GetWindowLong($hwnd,[Win32Helper]::GWL_EXSTYLE)
-        [Win32Helper]::SetWindowLong($hwnd,[Win32Helper]::GWL_EXSTYLE,$ex -bor [Win32Helper]::WS_EX_TRANSPARENT -bor [Win32Helper]::WS_EX_LAYERED)
-        $script:overlayInitialized=$true
+        $script:canvas = $script:window.FindName("OverlayCanvas")
+        if (-not $script:canvas) { throw "Canvas not found in XAML." }
+
+        $hwnd = $Process.MainWindowHandle
+        if ($hwnd -eq [IntPtr]::Zero) { 
+            $script:window.Left = 0
+            $script:window.Top = 0
+            $script:window.Width = 800
+            $script:window.Height = 600
+        } else {
+            Sync-OverlayGeometry -hwnd $hwnd
+        }
+
+        $script:window.Show()
+        $helper = New-Object System.Windows.Interop.WindowInteropHelper($script:window)
+        $hwnd = $helper.Handle
+        if ($hwnd -eq [IntPtr]::Zero) { throw "Failed to get window handle." }
+        
+        $ex = [Win32Helper]::GetWindowLong($hwnd, [Win32Helper]::GWL_EXSTYLE)
+        [Win32Helper]::SetWindowLong($hwnd, [Win32Helper]::GWL_EXSTYLE, $ex -bor [Win32Helper]::WS_EX_TRANSPARENT -bor [Win32Helper]::WS_EX_LAYERED)
+        $script:overlayInitialized = $true
         Write-Host '[+] overlay up (cached entities, distance-scaled dots, per-frame pump)' -ForegroundColor Green
-    } catch { Write-Host "[!] overlay init failed: $($_.Exception.Message)" -ForegroundColor Red }
+    } catch {
+        Write-Host "[!] overlay init failed: $($_.Exception.Message)" -ForegroundColor Red
+        # KILL ZOMBIE WINDOW: Prevents the "loading" cursor if init fails halfway
+        if ($script:window) {
+            try { $script:window.Close() } catch {}
+            $script:window = $null
+        }
+    }
 }
 
 # ---- EXPERIMENTAL CLICK GUI ----
@@ -492,20 +514,16 @@ function Initialize-ClickGUI {
         
         $script:menuWindow.Show()
         
-        # Apply WS_EX_NOACTIVATE so it doesn't steal focus from Roblox (prevents taskbar flash), 
-        # but remains fully clickable (unlike WS_EX_TRANSPARENT which lets clicks pass through).
         $helper = New-Object System.Windows.Interop.WindowInteropHelper($script:menuWindow)
         $hwnd = $helper.Handle
         $ex = [Win32Helper]::GetWindowLong($hwnd, [Win32Helper]::GWL_EXSTYLE)
         [Win32Helper]::SetWindowLong($hwnd, [Win32Helper]::GWL_EXSTYLE, $ex -bor [Win32Helper]::WS_EX_NOACTIVATE)
         
-        # Safe drag support
         $script:menuWindow.Add_MouseLeftButtonDown({
             param($sender, $e)
             try { $script:menuWindow.DragMove() } catch {}
         })
         
-        # Toggle logic
         $dotsToggle = $script:menuWindow.FindName("DotsToggle")
         if ($dotsToggle) {
             $dotsToggle.Add_Checked({ $script:showDots = $true })
@@ -526,12 +544,12 @@ function Initialize-ClickGUI {
 
 function Update-Overlay {
     param($Connection,$Cache)
-    if (-not $overlayInitialized -or -not $window) { return }
+    if (-not $overlayInitialized -or -not $script:window -or -not $script:canvas) { return }
     
     # ---- CLICK GUI: Respect dot toggle ----
     if (-not $script:showDots) {
-        if ($canvas.Children.Count -gt 0) {
-            $canvas.Children.Clear()
+        if ($script:canvas.Children.Count -gt 0) {
+            $script:canvas.Children.Clear()
             $script:playerEllipses.Clear()
         }
         return
@@ -544,7 +562,7 @@ function Update-Overlay {
     if ($veOff -gt 0) { $ve=[RbxMem.Mem]::U64($h,[uint64]$Connection.BaseAddress+$veOff); if ($ve -gt 0) { $vmAddr=$ve+$vmOff } }
     if ($vmAddr -eq 0) { return }
     $posOff=[RbxMem.Rbx]::OffsetOf('Primitive.Position')
-    $sw=[single]$window.Width; $sh=[single]$window.Height
+    $sw=[single]$script:window.Width; $sh=[single]$script:window.Height
     $active=@{}
     foreach ($ent in $Cache.Entities) {
         $rp=[RbxMem.Rbx]::ReadPosition($h,$ent.Prim,$posOff)
@@ -552,7 +570,7 @@ function Update-Overlay {
         $sp=[RbxMem.Rbx]::WorldToScreen($h,$vmAddr,$rp,$sw,$sh)
         if ($null -ne $sp) { $active[$ent.Name]=$sp }
     }
-    foreach ($n in @($script:playerEllipses.Keys)) { if (-not $active.ContainsKey($n)) { $null=$canvas.Children.Remove($script:playerEllipses[$n]); $null=$script:playerEllipses.Remove($n) } }
+    foreach ($n in @($script:playerEllipses.Keys)) { if (-not $active.ContainsKey($n)) { $null=$script:canvas.Children.Remove($script:playerEllipses[$n]); $null=$script:playerEllipses.Remove($n) } }
     foreach ($n in $active.Keys) {
         $p=$active[$n]
         $size=[math]::Max($dotMinSize,[math]::Min($dotMaxSize, $dotScale / [math]::Sqrt([math]::Max(1.0,$p[2]))))
@@ -563,13 +581,13 @@ function Update-Overlay {
             $e=New-Object System.Windows.Shapes.Ellipse
             $e.Fill=[System.Windows.Media.Brushes]::White
             $e.Stroke=[System.Windows.Media.Brushes]::Black
-            $null=$canvas.Children.Add($e); $script:playerEllipses[$n]=$e
+            $null=$script:canvas.Children.Add($e); $script:playerEllipses[$n]=$e
         }
         $e.Width=$size; $e.Height=$size
         $e.StrokeThickness=[math]::Max(0.75,$size*0.15)
         [System.Windows.Controls.Canvas]::SetLeft($e,$x); [System.Windows.Controls.Canvas]::SetTop($e,$y)
     }
-    $canvas.InvalidateVisual()
+    $script:canvas.InvalidateVisual()
 }
 
 $connection=$null; $game=$null; $cache=$null; $gameAnnounced=$false
@@ -653,15 +671,15 @@ while ($true) {
     if (-not $NoOverlay -and $connection -and $cache -and $overlayInitialized) {
         try { Update-Overlay -Connection $connection -Cache $cache } catch { }
     }
-    if ($overlayInitialized -and $window) {
-        try { $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render) } catch { }
+    if ($overlayInitialized -and $script:window) {
+        try { $script:window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render) } catch { }
     }
 
     Start-Sleep -Milliseconds 1
 }
 
 if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
-if ($window) { $window.Close() }
+if ($script:window) { $script:window.Close() }
 Write-Log ("[*] stopped after {0:N0}s" -f ((Get-Date)-$started).TotalSeconds) 'Cyan'
 
 Invoke-Cleanup
