@@ -1,6 +1,6 @@
 <#
     monitor.ps1 - Roblox Official Monitoring Tool.
-    imtheo offsets. Client-rect + DPI anchoring. Cached entities + per-frame minimal reads = near-zero lag.
+    imtheo offsets. Client-rect + DPI anchoring. Cached entities + per-frame minimal reads.
 
     Visuals:
     - Dots
@@ -8,15 +8,13 @@
     - Names
     - Health bars
 
-    Health:
-    - Built-in health check.
-    - Dead players disappear.
-    - Alive players reappear.
-
-    Menu:
-    - INSERT opens/closes the menu.
-    - Drag only the top MONITOR bar.
-    - Checkboxes toggle visuals.
+    Improvements:
+    - Faster overlay update loop.
+    - High-resolution timer boost.
+    - DPI awareness for better screen anchoring.
+    - View matrix read once per frame.
+    - Accurate box scaling using Head + lower body part projection.
+    - Dead players disappear and reappear when alive.
 #>
 
 [CmdletBinding()]
@@ -65,6 +63,20 @@ $script:showHealth = $true
 # ---- HEALTH OFFSETS ----
 $script:healthOffset = [uint64]0
 $script:maxHealthOffset = [uint64]0
+
+# ---- ACCURATE BOX PARTS ----
+$script:lowerPartNames = @(
+    'LeftFoot',
+    'RightFoot',
+    'Left Leg',
+    'Right Leg',
+    'LeftLowerLeg',
+    'RightLowerLeg',
+    'LeftUpperLeg',
+    'RightUpperLeg',
+    'LowerTorso',
+    'Torso'
+)
 
 function Write-Log {
     param([string]$Text, [string]$Colour = 'Gray')
@@ -118,6 +130,8 @@ function Invoke-Cleanup {
         try { $script:window.Close() } catch { }
     }
 
+    try { [void][Win32Helper]::timeEndPeriod(1) } catch { }
+
     # ZERO-TRACE CLEANUP
     if ($LogPath -and (Test-Path -LiteralPath $LogPath)) {
         try { Remove-Item -LiteralPath $LogPath -Force -ErrorAction SilentlyContinue } catch { }
@@ -161,6 +175,10 @@ public class Win32Helper {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+
+    [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint uPeriod);
+    [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint uPeriod);
 
     public const int GWL_EXSTYLE = -20;
     public const int WS_EX_TRANSPARENT = 0x00000020;
@@ -178,6 +196,12 @@ try {
 } catch {
     throw
 }
+
+# Improve overlay anchoring and reduce drift.
+try { [void][Win32Helper]::SetProcessDPIAware() } catch { }
+
+# Improve 1ms sleep accuracy.
+try { [void][Win32Helper]::timeBeginPeriod(1) } catch { }
 
 # ---- Hide console window as early as possible ----
 if (-not $ShowConsole) {
@@ -430,12 +454,18 @@ namespace RbxMem
             return p;
         }
 
-        public static float[] WorldToScreen(IntPtr h, ulong vmAddr, float[] wp, float sw, float sh) {
+        public static float[] ReadMatrix(IntPtr h, ulong vmAddr) {
             byte[] vb = Mem.Bytes(h, vmAddr, 64);
             if (vb == null) return null;
 
             float[] vm = new float[16];
             Buffer.BlockCopy(vb, 0, vm, 0, 64);
+
+            return vm;
+        }
+
+        public static float[] Project(float[] vm, float[] wp, float sw, float sh) {
+            if (vm == null || wp == null) return null;
 
             float w = vm[12] * wp[0] + vm[13] * wp[1] + vm[14] * wp[2] + vm[15];
             if (w <= 0.01f) return null;
@@ -446,14 +476,21 @@ namespace RbxMem
             float ndx = x / w;
             float ndy = y / w;
 
-            if (ndx < -1.05f || ndx > 1.05f || ndy < -1.05f || ndy > 1.05f) return null;
-            if (Math.Abs(x) < 0.005f && Math.Abs(y) < 0.005f) return null;
+            // Generous bounds so head/feet can be slightly off screen.
+            if (ndx < -2.0f || ndx > 2.0f || ndy < -2.0f || ndy > 2.0f) return null;
 
             return new float[] {
                 (sw / 2f) * (1f + ndx),
                 (sh / 2f) * (1f - ndy),
                 w
             };
+        }
+
+        public static float[] WorldToScreen(IntPtr h, ulong vmAddr, float[] wp, float sw, float sh) {
+            float[] vm = ReadMatrix(h, vmAddr);
+            if (vm == null) return null;
+
+            return Project(vm, wp, sw, sh);
         }
     }
 }
@@ -778,6 +815,7 @@ function Rebuild-PlayerCache {
 
     $healthOff = $script:healthOffset
     $maxOff = $script:maxHealthOffset
+    $lowerNames = $script:lowerPartNames
 
     foreach ($ch in [RbxMem.Rbx]::Children($h, $Game.Players)) {
         if ([RbxMem.Rbx]::ReadClass($h, $ch) -ne 'Player') { continue }
@@ -793,24 +831,35 @@ function Rebuild-PlayerCache {
         if ($mi -eq 0) { continue }
 
         $rp = 0
+        $head = 0
+        $lower = 0
         $hum = 0
 
         foreach ($part in [RbxMem.Rbx]::Children($h, $mi)) {
-            if ($rp -eq 0) {
+            if ($rp -eq 0 -or $head -eq 0 -or $lower -eq 0) {
                 $partName = [RbxMem.Rbx]::ReadName($h, $part)
-                if ($partName -eq 'HumanoidRootPart') {
+
+                if ($rp -eq 0 -and $partName -eq 'HumanoidRootPart') {
                     $rp = $part
+                }
+
+                if ($head -eq 0 -and $partName -eq 'Head') {
+                    $head = $part
+                }
+
+                if ($lower -eq 0 -and $partName -and ($lowerNames -contains $partName)) {
+                    $lower = $part
                 }
             }
 
-            if ($hum -eq 0) {
+            if ($healthOff -ne 0 -and $hum -eq 0) {
                 $partClass = [RbxMem.Rbx]::ReadClass($h, $part)
                 if ($partClass -eq 'Humanoid') {
                     $hum = $part
                 }
             }
 
-            if ($rp -ne 0 -and $hum -ne 0) {
+            if ($rp -ne 0 -and $head -ne 0 -and $lower -ne 0 -and ($healthOff -eq 0 -or $hum -ne 0)) {
                 break
             }
         }
@@ -819,6 +868,17 @@ function Rebuild-PlayerCache {
 
         $prim = [RbxMem.Mem]::U64($h, $rp + $bpOff)
         if ($prim -eq 0) { continue }
+
+        $headPrim = [uint64]0
+        $lowerPrim = [uint64]0
+
+        if ($head -ne 0) {
+            $headPrim = [RbxMem.Mem]::U64($h, $head + $bpOff)
+        }
+
+        if ($lower -ne 0) {
+            $lowerPrim = [RbxMem.Mem]::U64($h, $lower + $bpOff)
+        }
 
         $hasHealth = $false
         $health = 0.0
@@ -856,6 +916,8 @@ function Rebuild-PlayerCache {
         $list.Add([pscustomobject]@{
             Name = $name
             Prim = $prim
+            HeadPrim = $headPrim
+            LowerPrim = $lowerPrim
             Humanoid = $hum
             HasHealth = $hasHealth
             Health = $health
@@ -874,8 +936,8 @@ $script:window = $null
 $script:canvas = $null
 $script:playerVisuals = @{}
 
-$dotMinSize = 6.0
-$dotMaxSize = 14.0
+$dotMinSize = 4.0
+$dotMaxSize = 11.0
 $dotScale = 120.0
 
 function Sync-OverlayGeometry {
@@ -923,7 +985,9 @@ function Initialize-Overlay {
         Topmost="True"
         ShowInTaskbar="False"
         IsHitTestVisible="False"
-        ResizeMode="NoResize">
+        ResizeMode="NoResize"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
     <Canvas Name="OverlayCanvas" />
 </Window>
 "@
@@ -967,7 +1031,7 @@ function Initialize-Overlay {
         )
 
         $script:overlayInitialized = $true
-        Write-Host '[+] overlay up (dots, boxes, names, health, dead-hide)' -ForegroundColor Green
+        Write-Host '[+] overlay up (fast update, head/feet scaling, dead-hide)' -ForegroundColor Green
     } catch {
         Write-Host "[!] overlay init failed: $($_.Exception.Message)" -ForegroundColor Red
 
@@ -1152,7 +1216,9 @@ function Initialize-ClickGUI {
         ShowActivated="False"
         Width="210"
         SizeToContent="Height"
-        ResizeMode="NoResize">
+        ResizeMode="NoResize"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
     <Window.Resources>
         <Style x:Key="MonitorToggle" TargetType="CheckBox">
             <Setter Property="Margin" Value="0,4,0,0"/>
@@ -1237,7 +1303,7 @@ function Initialize-ClickGUI {
                       FontSize="13"
                       IsChecked="True"/>
 
-            <TextBlock Text="INSERT opens/closes | health check hides dead"
+            <TextBlock Text="INSERT opens/closes | accurate head/feet scaling"
                        Foreground="#777777"
                        FontSize="10"
                        TextWrapping="Wrap"
@@ -1361,6 +1427,9 @@ function Update-Overlay {
 
     if ($vmAddr -eq 0) { return }
 
+    $vm = [RbxMem.Rbx]::ReadMatrix($h, $vmAddr)
+    if ($null -eq $vm) { return }
+
     $posOff = [RbxMem.Rbx]::OffsetOf('Primitive.Position')
 
     $sw = [single]$script:window.Width
@@ -1369,25 +1438,88 @@ function Update-Overlay {
     $active = @{}
 
     foreach ($ent in $Cache.Entities) {
-        $rp = [RbxMem.Rbx]::ReadPosition($h, $ent.Prim, $posOff)
-        if ($null -eq $rp) { continue }
+        $rootPos = [RbxMem.Rbx]::ReadPosition($h, $ent.Prim, $posOff)
+        if ($null -eq $rootPos) { continue }
 
-        $sp = [RbxMem.Rbx]::WorldToScreen($h, $vmAddr, $rp, $sw, $sh)
-        if ($null -eq $sp) { continue }
+        $rootSp = [RbxMem.Rbx]::Project($vm, $rootPos, $sw, $sh)
+        if ($null -eq $rootSp) { continue }
 
         $active[$ent.Name] = $true
 
         $vis = Get-PlayerVisual -Name $ent.Name
 
-        $depth = [math]::Max(1.0, [single]$sp[2])
-        $dotSize = [math]::Max($dotMinSize, [math]::Min($dotMaxSize, $dotScale / [math]::Sqrt($depth)))
+        $headSp = $null
+        $lowerSp = $null
 
-        $boxH = [math]::Max(30.0, [math]::Min(160.0, $dotSize * 5.0))
-        $boxW = [math]::Max(16.0, $boxH * 0.55)
+        if ($ent.HeadPrim -ne 0) {
+            $headPos = [RbxMem.Rbx]::ReadPosition($h, $ent.HeadPrim, $posOff)
+            if ($null -ne $headPos) {
+                $headSp = [RbxMem.Rbx]::Project($vm, $headPos, $sw, $sh)
+            }
+        }
 
-        $centerY = $sp[1] - ($boxH * 0.05)
-        $boxX = $sp[0] - ($boxW / 2.0)
-        $boxY = $centerY - ($boxH / 2.0)
+        if ($ent.LowerPrim -ne 0) {
+            $lowerPos = [RbxMem.Rbx]::ReadPosition($h, $ent.LowerPrim, $posOff)
+            if ($null -ne $lowerPos) {
+                $lowerSp = [RbxMem.Rbx]::Project($vm, $lowerPos, $sw, $sh)
+            }
+        }
+
+        # ---- Accurate vertical box scaling ----
+        $topY = 0.0
+        $bottomY = 0.0
+        $hasVertical = $false
+
+        if ($headSp -and $lowerSp) {
+            $topY = [math]::Min($headSp[1], $lowerSp[1])
+            $bottomY = [math]::Max($headSp[1], $lowerSp[1])
+
+            if (($bottomY - $topY) -ge 4.0) {
+                $hasVertical = $true
+            }
+        }
+
+        if (-not $hasVertical -and $headSp) {
+            $delta = $rootSp[1] - $headSp[1]
+            if ($delta -ge 2.0) {
+                $topY = $headSp[1] - ($delta * 0.35)
+                $bottomY = $rootSp[1] + ($delta * 1.45)
+                $hasVertical = $true
+            }
+        }
+
+        if (-not $hasVertical -and $lowerSp) {
+            $delta = $lowerSp[1] - $rootSp[1]
+            if ($delta -ge 2.0) {
+                $topY = $rootSp[1] - ($delta * 1.20)
+                $bottomY = $lowerSp[1] + ($delta * 0.25)
+                $hasVertical = $true
+            }
+        }
+
+        if (-not $hasVertical) {
+            $depth = [math]::Max(1.0, [single]$rootSp[2])
+            $fallbackDot = [math]::Max($dotMinSize, [math]::Min($dotMaxSize, $dotScale / [math]::Sqrt($depth)))
+            $fallbackH = [math]::Max(18.0, [math]::Min(80.0, $fallbackDot * 4.5))
+
+            $topY = $rootSp[1] - ($fallbackH / 2.0)
+            $bottomY = $rootSp[1] + ($fallbackH / 2.0)
+        } else {
+            $rawH = $bottomY - $topY
+            $pad = $rawH * 0.05
+
+            $topY -= $pad
+            $bottomY += $pad
+        }
+
+        $boxH = $bottomY - $topY
+        if ($boxH -lt 4.0) { $boxH = 4.0 }
+
+        $boxW = [math]::Max(8.0, $boxH * 0.48)
+        $boxX = $rootSp[0] - ($boxW / 2.0)
+
+        # Dot scales from box height, so far players get tiny dots.
+        $dotSize = [math]::Max(3.5, [math]::Min(12.0, $boxH * 0.075))
 
         # Dot
         if ($script:showDots) {
@@ -1396,10 +1528,10 @@ function Update-Overlay {
 
             $dot.Width = $dotSize
             $dot.Height = $dotSize
-            $dot.StrokeThickness = [math]::Max(0.75, $dotSize * 0.15)
+            $dot.StrokeThickness = [math]::Max(0.65, $dotSize * 0.14)
 
-            [System.Windows.Controls.Canvas]::SetLeft($dot, $sp[0] - $dotSize / 2.0)
-            [System.Windows.Controls.Canvas]::SetTop($dot, $sp[1] - $dotSize / 2.0)
+            [System.Windows.Controls.Canvas]::SetLeft($dot, $rootSp[0] - $dotSize / 2.0)
+            [System.Windows.Controls.Canvas]::SetTop($dot, $rootSp[1] - $dotSize / 2.0)
         } else {
             Set-ElementVisible $vis.Dot $false
         }
@@ -1413,7 +1545,7 @@ function Update-Overlay {
             $box.Height = $boxH
 
             [System.Windows.Controls.Canvas]::SetLeft($box, $boxX)
-            [System.Windows.Controls.Canvas]::SetTop($box, $boxY)
+            [System.Windows.Controls.Canvas]::SetTop($box, $topY)
         } else {
             Set-ElementVisible $vis.Box $false
         }
@@ -1424,7 +1556,7 @@ function Update-Overlay {
             Set-ElementVisible $nm $true
 
             $nm.Text = $ent.Name
-            $nm.FontSize = [math]::Max(10.0, [math]::Min(15.0, $dotSize * 0.95))
+            $nm.FontSize = [math]::Max(9.0, [math]::Min(16.0, $boxH * 0.11))
 
             $nameWidth = 0
             try {
@@ -1437,13 +1569,9 @@ function Update-Overlay {
                 $nameWidth = $ent.Name.Length * ($nm.FontSize * 0.62)
             }
 
-            if ($script:showBoxes) {
-                $nameY = $boxY - ($nm.FontSize + 5)
-            } else {
-                $nameY = $sp[1] - $dotSize - ($nm.FontSize + 6)
-            }
+            $nameY = $topY - ($nm.FontSize + 4.0)
 
-            [System.Windows.Controls.Canvas]::SetLeft($nm, $sp[0] - $nameWidth / 2.0)
+            [System.Windows.Controls.Canvas]::SetLeft($nm, $rootSp[0] - $nameWidth / 2.0)
             [System.Windows.Controls.Canvas]::SetTop($nm, $nameY)
         } else {
             Set-ElementVisible $vis.Name $false
@@ -1451,23 +1579,10 @@ function Update-Overlay {
 
         # Health bar
         if ($script:showHealth -and $ent.HasHealth) {
-            if ($script:showBoxes) {
-                $barH = $boxH
-                $barX = $boxX
-                $barY = $boxY
-            } else {
-                $barH = [math]::Max(24.0, $dotSize * 4.0)
-                $barX = $sp[0]
-                $barY = $sp[1] - ($barH / 2.0)
-            }
-
-            $barW = [math]::Max(2.5, $boxW * 0.06)
-
-            if ($script:showBoxes) {
-                $barX = $boxX - $barW - 3
-            } else {
-                $barX = $sp[0] - ($dotSize / 2.0) - $barW - 5
-            }
+            $barH = $boxH
+            $barW = [math]::Max(2.0, $boxW * 0.08)
+            $barX = $boxX - $barW - 3.0
+            $barY = $topY
 
             $max = [single]$ent.MaxHealth
             if ($max -le 0) { $max = 100.0 }
@@ -1534,6 +1649,9 @@ $started = Get-Date
 $process = $null
 $exitKeySince = $null
 
+# Faster player cache rebuild for dead/alive updates.
+$slowPollMs = 100
+
 Write-Log ("[*] watching {0} (hold ] {1}ms to exit | INSERT for GUI)" -f $ProcessName, $ExitHoldMs) 'Cyan'
 
 while ($true) {
@@ -1586,7 +1704,7 @@ while ($true) {
     $script:insertWasPressed = $isInsertDown
 
     # ---- SLOW POLL: process/game state ----
-    if (($now - $lastSlow).TotalMilliseconds -ge 250) {
+    if (($now - $lastSlow).TotalMilliseconds -ge $slowPollMs) {
         $lastSlow = $now
 
         if (-not $process -or $process.HasExited) {
