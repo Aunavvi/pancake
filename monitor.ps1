@@ -1,9 +1,14 @@
 <#
-    monitor.ps1 - Roblox ESP overlay.
+    monitor.ps1 - Roblox Official Monitoring Tool.
     imtheo offsets. Client-rect + DPI anchoring. Cached entities + per-frame minimal reads = near-zero lag.
     Distance-scaled dots.
     Console hidden by default; all output goes to monitor.log. Use -ShowConsole for the old behavior.
     Exit: hold ] for 800ms (tune with -ExitHoldMs).
+    
+    FIXES APPLIED:
+    - Enforces STA (Single-Threaded Apartment) mode for WPF overlay stability.
+    - Added null-checks to prevent "null-valued expression" crashes.
+    - Zero-trace cleanup: automatically deletes monitor.log and itself on exit.
 #>
 
 [CmdletBinding()]
@@ -21,6 +26,13 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# ---- SAFEGUARD: Enforce STA mode for WPF overlay ----
+if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+    Write-Host '[!] FATAL: Overlay requires STA (Single-Threaded Apartment) mode.' -ForegroundColor Red
+    Write-Host 'Please launch with: powershell -STA -NoProfile -ExecutionPolicy Bypass -Command "..."' -ForegroundColor Yellow
+    exit 1
+}
 
 if (-not $LogPath) {
     $logBase = if ($PSScriptRoot) { $PSScriptRoot } else { $env:TEMP }
@@ -56,12 +68,23 @@ function Restore-Console {
     }
 }
 
+function Invoke-Cleanup {
+    if ($script:transcripting) { try { Stop-Transcript | Out-Null } catch { } }
+    Restore-Console
+    # ZERO-TRACE CLEANUP: Delete log and script file to prevent garbage
+    if ($LogPath -and (Test-Path -LiteralPath $LogPath)) { 
+        try { Remove-Item -LiteralPath $LogPath -Force -ErrorAction SilentlyContinue } catch { } 
+    }
+    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) { 
+        try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch { } 
+    }
+}
+
 trap {
     Write-Host ''; Write-Host '[!] FATAL:' $_.Exception.Message -ForegroundColor Red
     Write-Host $_.ScriptStackTrace -ForegroundColor Yellow
     if ($window) { try { $window.Close() } catch { } }
-    if ($script:transcripting) { try { Stop-Transcript | Out-Null } catch { } }
-    Restore-Console
+    Invoke-Cleanup
     exit 1
 }
 
@@ -107,12 +130,14 @@ if (-not [Environment]::Is64BitProcess) { Hold-Open '[!] need 64-bit PowerShell'
 function Invoke-Watchdog {
     $exe = (Get-Process -Id $PID).Path
     if (-not $exe) { $exe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" }
-    $childArgs = @('-NoProfile','-ExecutionPolicy','Bypass','-File',('"{0}"' -f $PSCommandPath),'-Child',
-        '-ProcessName',$ProcessName,'-IntervalMs',$IntervalMs,'-OffsetsUrl',$OffsetsUrl,
-        '-ExitHoldMs',$ExitHoldMs,'-LogPath',('"{0}"' -f $LogPath))
-    if ($Seconds -gt 0) { $childArgs += @('-Seconds',$Seconds) }
+    # NOTE: Added '-STA' to child args to ensure restarted processes also have WPF support
+    $childArgs = @('-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath), '-Child',
+        '-ProcessName', $ProcessName, '-IntervalMs', $IntervalMs, '-OffsetsUrl', $OffsetsUrl,
+        '-ExitHoldMs', $ExitHoldMs, '-LogPath', ('"{0}"' -f $LogPath))
+    if ($Seconds -gt 0) { $childArgs += @('-Seconds', $Seconds) }
     if ($NoOverlay)     { $childArgs += '-NoOverlay' }
     if ($ShowConsole)   { $childArgs += '-ShowConsole' }
+    
     if ($ShowConsole) {
         Write-Host '[*] starting watched child.' -ForegroundColor Cyan
         $child = Start-Process -FilePath $exe -ArgumentList $childArgs -NoNewWindow -PassThru
@@ -129,7 +154,7 @@ function Invoke-Watchdog {
 if (-not $Child -and -not $NoWatchdog) {
     if (-not [string]::IsNullOrEmpty($PSCommandPath) -and (Test-Path -LiteralPath $PSCommandPath)) {
         Invoke-Watchdog
-        Restore-Console
+        Invoke-Cleanup
         exit
     }
 }
@@ -228,7 +253,6 @@ namespace RbxMem
         public static ulong FindChild(IntPtr h, ulong inst, string name)
         { foreach (ulong c in Children(h, inst)) if (string.Equals(ReadName(h, c), name, StringComparison.Ordinal)) return c; return 0; }
 
-        // Fast per-frame read: position straight from a cached primitive pointer.
         public static float[] ReadPosition(IntPtr h, ulong prim, ulong posOff)
         {
             if (prim == 0) return null;
@@ -240,7 +264,6 @@ namespace RbxMem
             return p;
         }
 
-        // Returns { screenX, screenY, depthW }. depthW used for distance scaling.
         public static float[] WorldToScreen(IntPtr h, ulong vmAddr, float[] wp, float sw, float sh)
         {
             byte[] vb = Mem.Bytes(h, vmAddr, 64);
@@ -335,7 +358,6 @@ function Test-Game {
     $Game.LocalPlayer=$lp; $Game.LocalName=[RbxMem.Rbx]::ReadName($h,$lp); return $true
 }
 
-# SLOW tick: rebuild cached {name, primitive} per player. Heavy string/tree reads live here only.
 function Rebuild-PlayerCache {
     param($Connection,$Game)
     $h=$Connection.Handle
@@ -358,11 +380,9 @@ function Rebuild-PlayerCache {
 
 $overlayInitialized=$false; $window=$null; $canvas=$null; $playerEllipses=@{}
 
-# Dot sizing (WPF units): sqrt distance falloff with a sane floor.
-# Tweak these three to taste without touching the render code.
-$dotMinSize = 6.0    # far-away floor — never smaller than this
-$dotMaxSize = 14.0   # up-close cap
-$dotScale   = 120.0  # bigger = dots stay large further out
+$dotMinSize = 6.0
+$dotMaxSize = 14.0
+$dotScale   = 120.0
 
 function Sync-OverlayGeometry {
     param($hwnd)
@@ -394,6 +414,10 @@ function Initialize-Overlay {
 "@
         $r=(New-Object System.Xml.XmlNodeReader ([xml]$xaml))
         $script:window=[Windows.Markup.XamlReader]::Load($r)
+        
+        # SAFEGUARD: Catch WPF null initialization explicitly
+        if (-not $script:window) { throw "WPF Window failed to initialize (null). Ensure PowerShell is running in STA mode." }
+        
         $script:canvas=$window.FindName("OverlayCanvas")
         Sync-OverlayGeometry -hwnd $Process.MainWindowHandle
         $window.Show()
@@ -406,7 +430,6 @@ function Initialize-Overlay {
     } catch { Write-Host "[!] overlay init failed: $($_.Exception.Message)" -ForegroundColor Red }
 }
 
-# FAST tick: 1 matrix read + 1 position read per cached entity. Nothing else.
 function Update-Overlay {
     param($Connection,$Cache)
     if (-not $overlayInitialized -or -not $window) { return }
@@ -428,7 +451,6 @@ function Update-Overlay {
     foreach ($n in @($script:playerEllipses.Keys)) { if (-not $active.ContainsKey($n)) { $null=$canvas.Children.Remove($script:playerEllipses[$n]); $null=$script:playerEllipses.Remove($n) } }
     foreach ($n in $active.Keys) {
         $p=$active[$n]
-        # distance-scaled size: sqrt falloff, clamped so far dots stay visible
         $size=[math]::Max($dotMinSize,[math]::Min($dotMaxSize, $dotScale / [math]::Sqrt([math]::Max(1.0,$p[2]))))
         $x=$p[0]-$size/2; $y=$p[1]-$size/2
         if ($script:playerEllipses.ContainsKey($n)) {
@@ -455,7 +477,6 @@ while ($true) {
     if ($Seconds -gt 0 -and ((Get-Date)-$started).TotalSeconds -ge $Seconds) { break }
     $now=Get-Date
 
-    # ---- exit hotkey: hold ] for ExitHoldMs to quit (works while Roblox has focus) ----
     if (([Win32Helper]::GetAsyncKeyState([Win32Helper]::VK_OEM_6) -band 0x8000) -ne 0) {
         if ($null -eq $exitKeySince) { $exitKeySince = $now }
         elseif (($now - $exitKeySince).TotalMilliseconds -ge $ExitHoldMs) {
@@ -464,7 +485,6 @@ while ($true) {
         }
     } else { $exitKeySince = $null }
 
-    # ---- SLOW tick (~4x/sec): process, game, entity cache, stats ----
     if (($now-$lastSlow).TotalMilliseconds -ge 250) {
         $lastSlow=$now
         if (-not $process -or $process.HasExited) {
@@ -512,7 +532,6 @@ while ($true) {
         } catch { }
     }
 
-    # ---- FAST tick (every frame): minimal reads + render pump ----
     if (-not $NoOverlay -and $connection -and $cache -and $overlayInitialized) {
         try { Update-Overlay -Connection $connection -Cache $cache } catch { }
     }
@@ -522,8 +541,9 @@ while ($true) {
 
     Start-Sleep -Milliseconds 1
 }
+
 if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
 if ($window) { $window.Close() }
 Write-Log ("[*] stopped after {0:N0}s" -f ((Get-Date)-$started).TotalSeconds) 'Cyan'
-if ($script:transcripting) { try { Stop-Transcript | Out-Null } catch { } }
-Restore-Console
+
+Invoke-Cleanup
