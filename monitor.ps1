@@ -9,6 +9,7 @@
     - Enforces STA (Single-Threaded Apartment) mode for WPF overlay stability.
     - Added null-checks to prevent "null-valued expression" crashes.
     - Zero-trace cleanup: automatically deletes monitor.log and itself on exit.
+    - EXPERIMENTAL: Clean, draggable Click GUI toggled via INSERT key with ESP dot toggle.
 #>
 
 [CmdletBinding()]
@@ -44,6 +45,12 @@ $script:consoleWasVisible = $false
 $script:consoleHidden = $false
 $script:transcripting = $false
 
+# ---- CLICK GUI STATE ----
+$script:guiVisible = $false
+$script:showDots = $true
+$script:menuWindow = $null
+$script:insertWasPressed = $false
+
 function Write-Log { param([string]$Text, [string]$Colour = 'Gray') Write-Host $Text -ForegroundColor $Colour }
 
 function Add-LogLine {
@@ -71,6 +78,7 @@ function Restore-Console {
 function Invoke-Cleanup {
     if ($script:transcripting) { try { Stop-Transcript | Out-Null } catch { } }
     Restore-Console
+    if ($script:menuWindow) { try { $script:menuWindow.Close() } catch { } }
     # ZERO-TRACE CLEANUP: Delete log and script file to prevent garbage
     if ($LogPath -and (Test-Path -LiteralPath $LogPath)) { 
         try { Remove-Item -LiteralPath $LogPath -Force -ErrorAction SilentlyContinue } catch { } 
@@ -84,6 +92,7 @@ trap {
     Write-Host ''; Write-Host '[!] FATAL:' $_.Exception.Message -ForegroundColor Red
     Write-Host $_.ScriptStackTrace -ForegroundColor Yellow
     if ($window) { try { $window.Close() } catch { } }
+    if ($script:menuWindow) { try { $script:menuWindow.Close() } catch { } }
     Invoke-Cleanup
     exit 1
 }
@@ -111,6 +120,7 @@ public class Win32Helper {
     public const int SW_HIDE = 0;
     public const int SW_SHOW = 5;
     public const int VK_OEM_6 = 0xDD; // the ] key on US layouts
+    public const int VK_INSERT = 0x2D; // Insert key
 }
 "@
 try { Add-Type -TypeDefinition $win32Signature -ErrorAction Stop } catch { throw }
@@ -130,7 +140,6 @@ if (-not [Environment]::Is64BitProcess) { Hold-Open '[!] need 64-bit PowerShell'
 function Invoke-Watchdog {
     $exe = (Get-Process -Id $PID).Path
     if (-not $exe) { $exe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" }
-    # NOTE: Added '-STA' to child args to ensure restarted processes also have WPF support
     $childArgs = @('-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath), '-Child',
         '-ProcessName', $ProcessName, '-IntervalMs', $IntervalMs, '-OffsetsUrl', $OffsetsUrl,
         '-ExitHoldMs', $ExitHoldMs, '-LogPath', ('"{0}"' -f $LogPath))
@@ -415,7 +424,6 @@ function Initialize-Overlay {
         $r=(New-Object System.Xml.XmlNodeReader ([xml]$xaml))
         $script:window=[Windows.Markup.XamlReader]::Load($r)
         
-        # SAFEGUARD: Catch WPF null initialization explicitly
         if (-not $script:window) { throw "WPF Window failed to initialize (null). Ensure PowerShell is running in STA mode." }
         
         $script:canvas=$window.FindName("OverlayCanvas")
@@ -430,9 +438,86 @@ function Initialize-Overlay {
     } catch { Write-Host "[!] overlay init failed: $($_.Exception.Message)" -ForegroundColor Red }
 }
 
+# ---- EXPERIMENTAL CLICK GUI ----
+function Initialize-ClickGUI {
+    try {
+        Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase -ErrorAction Stop
+        $menuXaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Monitor" WindowStyle="None" AllowsTransparency="True"
+        Background="Transparent" Topmost="True" ShowInTaskbar="False"
+        Width="180" Height="90" ResizeMode="NoResize">
+    <Border CornerRadius="8" Background="#E61E1E1E" BorderBrush="#3A3A3A" BorderThickness="1" MouseDown="Border_MouseDown">
+        <StackPanel Margin="15, 10, 15, 10">
+            <TextBlock Text="MONITOR" Foreground="#4CAF50" FontFamily="Segoe UI" FontWeight="SemiBold" FontSize="12" HorizontalAlignment="Center" Margin="0,0,0,8"/>
+            <CheckBox x:Name="DotsToggle" Content="Show Player Dots" Foreground="White" FontFamily="Segoe UI" FontSize="13" IsChecked="True" Cursor="Hand">
+                <CheckBox.Style>
+                    <Style TargetType="CheckBox">
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="CheckBox">
+                                    <StackPanel Orientation="Horizontal" Cursor="Hand">
+                                        <Border x:Name="ToggleBorder" Width="36" Height="18" CornerRadius="9" Background="#555555" BorderThickness="0">
+                                            <Ellipse x:Name="ToggleThumb" Width="14" Height="14" Fill="White" HorizontalAlignment="Left" Margin="2,0,0,0"/>
+                                        </Border>
+                                        <TextBlock Text="{TemplateBinding Content}" Foreground="White" Margin="10,0,0,0" VerticalAlignment="Center" FontSize="13"/>
+                                    </StackPanel>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsChecked" Value="True">
+                                            <Setter TargetName="ToggleBorder" Property="Background" Value="#4CAF50"/>
+                                            <Setter TargetName="ToggleThumb" Property="HorizontalAlignment" Value="Right"/>
+                                            <Setter TargetName="ToggleThumb" Property="Margin" Value="0,0,2,0"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </CheckBox.Style>
+            </CheckBox>
+        </StackPanel>
+    </Border>
+</Window>
+"@
+        $r = (New-Object System.Xml.XmlNodeReader ([xml]$menuXaml))
+        $script:menuWindow = [Windows.Markup.XamlReader]::Load($r)
+        
+        if (-not $script:menuWindow) { throw "Click GUI failed to initialize." }
+        
+        # Drag support
+        $script:menuWindow.Add_MouseDown({ param($s,$e) $script:menuWindow.DragMove() })
+        
+        # Toggle logic
+        $dotsToggle = $script:menuWindow.FindName("DotsToggle")
+        $dotsToggle.Add_Checked({ $script:showDots = $true })
+        $dotsToggle.Add_Unchecked({ 
+            $script:showDots = $false
+            if ($canvas) { 
+                $canvas.Children.Clear()
+                $script:playerEllipses.Clear() 
+            }
+        })
+        
+        Write-Host '[+] click gui initialized (Press INSERT to toggle)' -ForegroundColor Green
+    } catch {
+        Write-Host "[!] click gui init failed: $($_.Exception.Message)" -ForegroundColor Red
+    }
+}
+
 function Update-Overlay {
     param($Connection,$Cache)
     if (-not $overlayInitialized -or -not $window) { return }
+    
+    # ---- CLICK GUI: Respect dot toggle ----
+    if (-not $script:showDots) {
+        if ($canvas.Children.Count -gt 0) {
+            $canvas.Children.Clear()
+            $script:playerEllipses.Clear()
+        }
+        return
+    }
+    
     Sync-OverlayGeometry -hwnd $process.MainWindowHandle
     $h=$Connection.Handle
     $veOff=[RbxMem.Rbx]::OffsetOf('VisualEngine.Pointer'); $vmOff=[RbxMem.Rbx]::OffsetOf('VisualEngine.ViewMatrix')
@@ -471,12 +556,13 @@ function Update-Overlay {
 $connection=$null; $game=$null; $cache=$null; $gameAnnounced=$false
 $lastSample=$null; $lastConsole=[datetime]::MinValue; $lastSlow=[datetime]::MinValue
 $started=Get-Date; $process=$null; $exitKeySince=$null
-Write-Log ("[*] watching {0} (hold ] {1}ms to exit)" -f $ProcessName,$ExitHoldMs) 'Cyan'
+Write-Log ("[*] watching {0} (hold ] {1}ms to exit | INSERT for GUI)" -f $ProcessName,$ExitHoldMs) 'Cyan'
 
 while ($true) {
     if ($Seconds -gt 0 -and ((Get-Date)-$started).TotalSeconds -ge $Seconds) { break }
     $now=Get-Date
 
+    # ---- EXIT KEY ----
     if (([Win32Helper]::GetAsyncKeyState([Win32Helper]::VK_OEM_6) -band 0x8000) -ne 0) {
         if ($null -eq $exitKeySince) { $exitKeySince = $now }
         elseif (($now - $exitKeySince).TotalMilliseconds -ge $ExitHoldMs) {
@@ -484,6 +570,19 @@ while ($true) {
             break
         }
     } else { $exitKeySince = $null }
+
+    # ---- CLICK GUI TOGGLE (INSERT KEY) ----
+    $isInsertDown = ([Win32Helper]::GetAsyncKeyState([Win32Helper]::VK_INSERT) -band 0x8000) -ne 0
+    if ($isInsertDown -and -not $script:insertWasPressed) {
+        $script:guiVisible = -not $script:guiVisible
+        if ($script:guiVisible) {
+            if (-not $script:menuWindow) { Initialize-ClickGUI }
+            $script:menuWindow.Show()
+        } else {
+            if ($script:menuWindow) { $script:menuWindow.Hide() }
+        }
+    }
+    $script:insertWasPressed = $isInsertDown
 
     if (($now-$lastSlow).TotalMilliseconds -ge 250) {
         $lastSlow=$now
