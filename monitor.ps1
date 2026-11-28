@@ -530,7 +530,6 @@ function Resolve-Offsets {
         $text = if ($response -is [string]) { $response } else { [string]$response.Content }
         $webTable = Get-OffsetTable -Text $text
         
-        # Map web dump keys to our expected keys (using array of pairs to avoid duplicate key issue)
         $keyMappings = @(
             @('CFrame', 'BasePart.CFrame'),
             @('ViewMatrix', 'VisualEngine.ViewMatrix'),
@@ -584,13 +583,27 @@ function Resolve-Game {
     param($Connection)
     $handle = $Connection.Handle
     $fakeDataModel = [RbxMem.Mem]::U64($handle, [uint64]$Connection.BaseAddress + [RbxMem.Rbx]::OffsetOf('FakeDataModel.Pointer'))
-    if ($fakeDataModel -eq 0) { return $null }
+    if ($fakeDataModel -eq 0) { 
+        Write-Host '[.] Waiting for game to load (FakeDataModel not found)...' -ForegroundColor DarkGray
+        return $null 
+    }
     
     $dataModel = [RbxMem.Mem]::U64($handle, $fakeDataModel + [RbxMem.Rbx]::OffsetOf('FakeDataModel.RealDataModel'))
-    if ($dataModel -eq 0 -or [RbxMem.Rbx]::ReadClass($handle, $dataModel) -ne 'DataModel') { return $null }
+    if ($dataModel -eq 0) { 
+        Write-Host '[.] Waiting for game to load (DataModel not found)...' -ForegroundColor DarkGray
+        return $null 
+    }
+    
+    if ([RbxMem.Rbx]::ReadClass($handle, $dataModel) -ne 'DataModel') { 
+        Write-Host '[.] Waiting for game to load (invalid DataModel class)...' -ForegroundColor DarkGray
+        return $null 
+    }
     
     $players = [RbxMem.Rbx]::FindChildByClass($handle, $dataModel, 'Players')
-    if ($players -eq 0) { return $null }
+    if ($players -eq 0) { 
+        Write-Host '[.] Waiting for game to load (Players service not found)...' -ForegroundColor DarkGray
+        return $null 
+    }
     
     $localPlayer = [RbxMem.Mem]::U64($handle, $players + [RbxMem.Rbx]::OffsetOf('Player.LocalPlayer'))
     $placeId = [RbxMem.Mem]::U64($handle, $dataModel + [RbxMem.Rbx]::OffsetOf('DataModel.PlaceId'))
@@ -638,7 +651,7 @@ $playerEllipses = @{}
 
 function Initialize-Overlay {
     param($Process)
-    if ($overlayInitialized) { return $true }
+    if ($overlayInitialized) { return }
     try {
         Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase -ErrorAction Stop
         $xaml = @"
@@ -663,10 +676,8 @@ function Initialize-Overlay {
         $window.Show()
         $script:overlayInitialized = $true
         Write-Host '[+] Overlay initialized' -ForegroundColor Green
-        return $true
     } catch {
         Write-Host "[!] Failed to initialize overlay: $($_.Exception.Message)" -ForegroundColor Red
-        return $false
     }
 }
 
@@ -761,6 +772,7 @@ $lastConsole = [datetime]::MinValue
 $started = Get-Date
 
 Write-Log ("[*] Watching {0} - Ctrl+C to stop" -f $ProcessName) 'Cyan'
+Write-Host '[*] Join a game to see the overlay activate' -ForegroundColor DarkYellow
 
 while ($true) {
     if ($Seconds -gt 0 -and ((Get-Date) - $started).TotalSeconds -ge $Seconds) { break }
