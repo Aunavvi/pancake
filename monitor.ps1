@@ -1,7 +1,7 @@
 <#
     monitor.ps1 - Roblox monitor with active Entity Overlay (ESP).
     Uses offsets from imtheo.lol exclusively.
-    Features: Uncapped FPS (1ms loop), perfect center alignment, OS-level click-through.
+    Features: True uncapped FPS, Camera CFrame-based W2S, OS-level click-through.
 #>
 
 [CmdletBinding()]
@@ -291,49 +291,69 @@ namespace RbxMem
             return pos;
         }
 
-        public static float[] WorldToScreen(IntPtr handle, ulong viewMatrixAddr, float[] worldPos, int screenWidth, int screenHeight)
+        // Read Camera CFrame (position + rotation) directly from Camera instance
+        public static float[] GetCameraCFrame(IntPtr handle, ulong cameraInstance)
         {
-            byte[] vmBytes = Mem.Bytes(handle, viewMatrixAddr, 64);
-            if (vmBytes == null) return null;
+            if (cameraInstance == 0) return null;
             
-            float[] vm = new float[16];
-            Buffer.BlockCopy(vmBytes, 0, vm, 0, 64);
+            // Camera CFrame is 64 bytes: position (12 bytes) + rotation matrix (48 bytes)
+            byte[] cframeBytes = Mem.Bytes(handle, cameraInstance + OffsetOf("Camera.CFrame"), 60);
+            if (cframeBytes == null) return null;
+            
+            float[] cframe = new float[15];
+            cframe[0] = BitConverter.ToSingle(cframeBytes, 0);  // X
+            cframe[1] = BitConverter.ToSingle(cframeBytes, 4);  // Y
+            cframe[2] = BitConverter.ToSingle(cframeBytes, 8);  // Z
+            cframe[3] = BitConverter.ToSingle(cframeBytes, 12); // R00
+            cframe[4] = BitConverter.ToSingle(cframeBytes, 16); // R01
+            cframe[5] = BitConverter.ToSingle(cframeBytes, 20); // R02
+            cframe[6] = BitConverter.ToSingle(cframeBytes, 24); // R10
+            cframe[7] = BitConverter.ToSingle(cframeBytes, 28); // R11
+            cframe[8] = BitConverter.ToSingle(cframeBytes, 32); // R12
+            cframe[9] = BitConverter.ToSingle(cframeBytes, 36); // R20
+            cframe[10] = BitConverter.ToSingle(cframeBytes, 40); // R21
+            cframe[11] = BitConverter.ToSingle(cframeBytes, 44); // R22
+            cframe[12] = BitConverter.ToSingle(cframeBytes, 48); // FOV
+            cframe[13] = BitConverter.ToSingle(cframeBytes, 52); // AspectRatio
+            cframe[14] = BitConverter.ToSingle(cframeBytes, 56); // NearZ
+            
+            return cframe;
+        }
 
-            // Try Standard Layout with stricter W validation
-            float w = vm[3] * worldPos[0] + vm[7] * worldPos[1] + vm[11] * worldPos[2] + vm[15];
-            if (w > 1.0f) // Stricter check to prevent edge-case distortion
-            {
-                float x = vm[0] * worldPos[0] + vm[4] * worldPos[1] + vm[8] * worldPos[2] + vm[12];
-                float y = vm[1] * worldPos[0] + vm[5] * worldPos[1] + vm[9] * worldPos[2] + vm[13];
-                
-                float screenX = (screenWidth / 2f) + (x * (screenWidth / 2f) / w);
-                float screenY = (screenHeight / 2f) - (y * (screenHeight / 2f) / w);
-                
-                // Validate screen bounds before returning
-                if (screenX >= -100 && screenX <= screenWidth + 100 && screenY >= -100 && screenY <= screenHeight + 100)
-                {
-                    return new float[] { screenX, screenY };
-                }
-            }
-
-            // Try Transposed Layout with stricter W validation
-            float wT = vm[12] * worldPos[0] + vm[13] * worldPos[1] + vm[14] * worldPos[2] + vm[15];
-            if (wT > 1.0f) // Stricter check
-            {
-                float x = vm[0] * worldPos[0] + vm[1] * worldPos[1] + vm[2] * worldPos[2] + vm[3];
-                float y = vm[4] * worldPos[0] + vm[5] * worldPos[1] + vm[6] * worldPos[2] + vm[7];
-                
-                float screenX = (screenWidth / 2f) + (x * (screenWidth / 2f) / wT);
-                float screenY = (screenHeight / 2f) - (y * (screenHeight / 2f) / wT);
-                
-                // Validate screen bounds before returning
-                if (screenX >= -100 && screenX <= screenWidth + 100 && screenY >= -100 && screenY <= screenHeight + 100)
-                {
-                    return new float[] { screenX, screenY };
-                }
-            }
-
-            return null;
+        // W2S using Camera CFrame (much more accurate than ViewMatrix)
+        public static float[] WorldToScreen(IntPtr handle, ulong cameraInstance, float[] worldPos, int screenWidth, int screenHeight)
+        {
+            float[] cam = GetCameraCFrame(handle, cameraInstance);
+            if (cam == null) return null;
+            
+            float camX = cam[0], camY = cam[1], camZ = cam[2];
+            float r00 = cam[3], r01 = cam[4], r02 = cam[5];
+            float r10 = cam[6], r11 = cam[7], r12 = cam[8];
+            float r20 = cam[9], r21 = cam[10], r22 = cam[11];
+            float fov = cam[12];
+            float aspect = cam[13];
+            
+            if (fov <= 0 || aspect <= 0) return null;
+            
+            // Transform world position to camera space
+            float dx = worldPos[0] - camX;
+            float dy = worldPos[1] - camY;
+            float dz = worldPos[2] - camZ;
+            
+            // Apply camera rotation (inverse transform)
+            float cx = r00 * dx + r10 * dy + r20 * dz;
+            float cy = r01 * dx + r11 * dy + r21 * dz;
+            float cz = r02 * dx + r12 * dy + r22 * dz;
+            
+            // Check if behind camera
+            if (cz <= 0.1f) return null;
+            
+            // Project to screen
+            float tanFov = (float)Math.Tan(fov * Math.PI / 360.0);
+            float screenX = (screenWidth / 2f) + (cx / (cz * tanFov * aspect)) * (screenWidth / 2f);
+            float screenY = (screenHeight / 2f) - (cy / (cz * tanFov)) * (screenHeight / 2f);
+            
+            return new float[] { screenX, screenY };
         }
     }
 }
@@ -390,7 +410,7 @@ function Get-MissingOffsets {
     if (-not $NoOverlay) {
         $required += @(
             'Player.ModelInstance', 'BasePart.Primitive', 'Primitive.Position',
-            'VisualEngine.Pointer', 'VisualEngine.ViewMatrix'
+            'Workspace.CurrentCamera', 'Camera.CFrame'
         )
     }
     $missing = New-Object System.Collections.Generic.List[string]
@@ -456,6 +476,11 @@ function Resolve-Game {
     
     if ([RbxMem.Rbx]::ReadClass($handle, $dataModel) -ne 'DataModel') { return $null }
     
+    $workspace = [RbxMem.Rbx]::FindChildByClass($handle, $dataModel, 'Workspace')
+    if ($workspace -eq 0) { return $null }
+    
+    $camera = [RbxMem.Mem]::U64($handle, $workspace + [RbxMem.Rbx]::OffsetOf('Workspace.CurrentCamera'))
+    
     $players = [RbxMem.Rbx]::FindChildByClass($handle, $dataModel, 'Players')
     if ($players -eq 0) { return $null }
     
@@ -465,6 +490,7 @@ function Resolve-Game {
     return [pscustomobject]@{
         DataModel   = $dataModel
         Players     = $players
+        Camera      = $camera
         LocalPlayer = $localPlayer
         LocalName   = $(if ($localPlayer -ne 0) { [RbxMem.Rbx]::ReadName($handle, $localPlayer) } else { $null })
         PlaceId     = $placeId
@@ -534,7 +560,7 @@ function Initialize-Overlay {
         [Win32Helper]::SetWindowLong($hwnd, [Win32Helper]::GWL_EXSTYLE, $exStyle -bor [Win32Helper]::WS_EX_TRANSPARENT -bor [Win32Helper]::WS_EX_LAYERED)
         
         $script:overlayInitialized = $true
-        Write-Host '[+] Overlay initialized (Uncapped FPS, Perfect Center Alignment, 100% Click-Through)' -ForegroundColor Green
+        Write-Host '[+] Overlay initialized (Camera CFrame W2S, True Uncapped FPS, 100% Click-Through)' -ForegroundColor Green
     } catch {
         Write-Host "[!] Failed to initialize overlay: $($_.Exception.Message)" -ForegroundColor Red
     }
@@ -553,18 +579,9 @@ function Update-Overlay {
     }
 
     $handle = $Connection.Handle
-    $vePtrOffset = [RbxMem.Rbx]::OffsetOf('VisualEngine.Pointer')
-    $viewMatrixOffset = [RbxMem.Rbx]::OffsetOf('VisualEngine.ViewMatrix')
-    
-    $viewMatrixAddr = 0
-    if ($vePtrOffset -gt 0) {
-        $vePtr = [RbxMem.Mem]::U64($handle, [uint64]$Connection.BaseAddress + $vePtrOffset)
-        if ($vePtr -gt 0) { $viewMatrixAddr = $vePtr + $viewMatrixOffset }
-    }
-
     $activePlayers = @{}
     
-    if ($viewMatrixAddr -gt 0 -and $Game -and $Game.Players -gt 0) {
+    if ($Game -and $Game.Camera -gt 0 -and $Game.Players -gt 0) {
         foreach ($child in [RbxMem.Rbx]::Children($handle, $Game.Players)) {
             if ([RbxMem.Rbx]::ReadClass($handle, $child) -eq 'Player') {
                 $name = [RbxMem.Rbx]::ReadName($handle, $child)
@@ -577,11 +594,12 @@ function Update-Overlay {
                 $rootPos = [RbxMem.Rbx]::GetRootPosition($handle, $modelInstance)
                 if ($null -eq $rootPos) { continue }
                 
-                # NO Y-OFFSET for perfect center alignment
-                $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $viewMatrixAddr, $rootPos, $window.Width, $window.Height)
+                $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $Game.Camera, $rootPos, $window.Width, $window.Height)
                 
                 if ($null -ne $screenPos) {
-                    $activePlayers[$name] = $screenPos
+                    if ($screenPos[0] -ge 0 -and $screenPos[0] -le $window.Width -and $screenPos[1] -ge 0 -and $screenPos[1] -le $window.Height) {
+                        $activePlayers[$name] = $screenPos
+                    }
                 }
             }
         }
@@ -617,10 +635,9 @@ function Update-Overlay {
         }
     }
     
-    # Force WPF to repaint immediately
+    # Force immediate repaint without blocking
     try {
         $canvas.InvalidateVisual()
-        $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
     } catch { }
 }
 
@@ -708,8 +725,8 @@ while ($true) {
         }
     } catch { }
 
-    # UNCAPPED FPS: 1ms sleep = theoretical 1000 FPS
-    Start-Sleep -Milliseconds 1
+    # TRUE UNCAPPED: No sleep, just yield thread
+    [System.Threading.Thread]::Yield()
 }
 
 if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
