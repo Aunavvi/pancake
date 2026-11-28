@@ -1,17 +1,13 @@
 <#
     monitor.ps1 - Zero-Trace Roblox Monitoring Tool
 
-    OPSEC:
-    - Deletes log + script on exit.
-    - No config files.
+    - Self-deletes on exit.
+    - No log file by default.
+    - Single-pass ESP renderer.
     - WDA_EXCLUDEFROMCAPTURE.
     - Hidden from Alt+Tab.
-    - In-memory settings only.
-
-    PERFORMANCE:
-    - Custom single-pass renderer.
-    - No per-player WPF element spam.
-    - Freshest view matrix read after positions.
+    - Insert menu.
+    - Dead-player hiding.
 #>
 
 [CmdletBinding()]
@@ -60,13 +56,14 @@ $script:showHealthText = $false
 $script:healthOffset = [uint64]0
 $script:maxHealthOffset = [uint64]0
 
-function Write-Log { param([string]$Text, [string]$Colour = 'Gray') Write-Host $Text -ForegroundColor $Colour }
+function Write-Log {
+    param([string]$Text, [string]$Colour = 'Gray')
+    Write-Host $Text -ForegroundColor $Colour
+}
 
 function Add-LogLine {
     param([string]$Text)
-    try {
-        Add-Content -LiteralPath $LogPath -Value ("{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date), $Text) -Encoding UTF8
-    } catch { }
+    # No logging by default.
 }
 
 function Hold-Open {
@@ -97,25 +94,79 @@ function Restore-Console {
     }
 }
 
+function Remove-ScriptFile {
+    if ([string]::IsNullOrEmpty($PSCommandPath)) { return }
+
+    try {
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+    } catch { }
+
+    for ($i = 0; $i -lt 12; $i++) {
+        if (-not (Test-Path -LiteralPath $PSCommandPath)) { return }
+
+        try {
+            $item = Get-Item -LiteralPath $PSCommandPath -ErrorAction Stop
+            $item.Attributes = 'Normal'
+        } catch { }
+
+        try {
+            Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction Stop
+            if (-not (Test-Path -LiteralPath $PSCommandPath)) { return }
+        } catch { }
+
+        try {
+            [System.IO.File]::Delete($PSCommandPath)
+            if (-not (Test-Path -LiteralPath $PSCommandPath)) { return }
+        } catch { }
+
+        Start-Sleep -Milliseconds 150
+    }
+
+    # Last resort: delayed hidden delete if the file is still locked.
+    try {
+        $psExe = (Get-Process -Id $PID).Path
+        if (-not $psExe) {
+            $psExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+        }
+
+        $escapedPath = $PSCommandPath.Replace("'", "''")
+        $delCommand = "Start-Sleep -Milliseconds 800; try { Remove-Item -LiteralPath '$escapedPath' -Force -ErrorAction SilentlyContinue } catch {}"
+
+        Start-Process -FilePath $psExe -ArgumentList @(
+            '-STA',
+            '-NoProfile',
+            '-NonInteractive',
+            '-WindowStyle', 'Hidden',
+            '-Command', $delCommand
+        ) -WindowStyle Hidden | Out-Null
+    } catch { }
+}
+
 function Invoke-Cleanup {
-    if ($script:transcripting) { try { Stop-Transcript | Out-Null } catch { } }
+    if ($script:transcripting) {
+        try { Stop-Transcript | Out-Null } catch { }
+    }
 
     Restore-Console
 
-    if ($script:menuWindow) { try { $script:menuWindow.Close() } catch { } }
-    if ($script:window) { try { $script:window.Close() } catch { } }
+    if ($script:menuWindow) {
+        try { $script:menuWindow.Close() } catch { }
+    }
+
+    if ($script:window) {
+        try { $script:window.Close() } catch { }
+    }
 
     try { [void][Win32Helper]::timeEndPeriod(1) } catch { }
 
-    # ZERO-TRACE: Delete log
+    # Delete log if it somehow exists.
     if ($LogPath -and (Test-Path -LiteralPath $LogPath)) {
         try { Remove-Item -LiteralPath $LogPath -Force -ErrorAction SilentlyContinue } catch { }
     }
 
-    # ZERO-TRACE: Delete script itself
-    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
-        try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch { }
-    }
+    # Delete script file.
+    Remove-ScriptFile
 }
 
 trap {
@@ -181,7 +232,9 @@ public class Win32Helper {
 }
 "@
 
-try { Add-Type -TypeDefinition $win32Signature -ErrorAction Stop } catch { throw }
+if (-not ([System.Management.Automation.PSTypeName]'Win32Helper').Type) {
+    try { Add-Type -TypeDefinition $win32Signature -ErrorAction Stop } catch { throw }
+}
 
 try { [void][Win32Helper]::SetProcessDPIAware() } catch { }
 try { [void][Win32Helper]::timeBeginPeriod(1) } catch { }
@@ -263,7 +316,6 @@ function Invoke-Watchdog {
         Write-Host '[*] starting watched child.' -ForegroundColor Cyan
         $child = Start-Process -FilePath $exe -ArgumentList $childArgs -NoNewWindow -PassThru
     } else {
-        Add-LogLine '[watchdog] starting watched child (hidden).'
         $child = Start-Process -FilePath $exe -ArgumentList $childArgs -WindowStyle Hidden -PassThru
     }
 
@@ -273,8 +325,6 @@ function Invoke-Watchdog {
     try {
         if ($child.HasExited) { $code = $child.ExitCode }
     } catch { }
-
-    Add-LogLine "[watchdog] child ended: $code"
 
     if ($ShowConsole) {
         Hold-Open "[!] ended: $code"
@@ -289,12 +339,7 @@ if (-not $Child -and -not $NoWatchdog) {
     }
 }
 
-if (-not $ShowConsole -and -not $script:transcripting) {
-    try {
-        Start-Transcript -Path $LogPath -Append | Out-Null
-        $script:transcripting = $true
-    } catch { }
-}
+# No transcript / no log file by default.
 
 $engineSource = @'
 using System;
@@ -899,46 +944,13 @@ function Rebuild-PlayerCache {
     }
 }
 
-$script:overlayInitialized = $false
-$script:window = $null
-$script:overlayControl = $null
+function Add-EspOverlayType {
+    if (([System.Management.Automation.PSTypeName]'EspNs.EspOverlay').Type) {
+        return
+    }
 
-function Sync-OverlayGeometry {
-    param($hwnd)
-
-    if (-not $script:window) { return }
-
-    $cr = New-Object Win32Helper+RECT
-    if (-not [Win32Helper]::GetClientRect($hwnd, [ref]$cr)) { return }
-
-    $pt = New-Object Win32Helper+POINT
-    if (-not [Win32Helper]::ClientToScreen($hwnd, [ref]$pt)) { return }
-
-    $dpi = [Win32Helper]::GetDpiForWindow($hwnd)
-    if ($dpi -eq 0) { $dpi = 96 }
-
-    $scale = $dpi / 96.0
-
-    $w = ($cr.Right - $cr.Left) / $scale
-    $h = ($cr.Bottom - $cr.Top) / $scale
-
-    if ($w -lt 50 -or $h -lt 50) { return }
-
-    $script:window.Left = $pt.X / $scale
-    $script:window.Top = $pt.Y / $scale
-    $script:window.Width = $w
-    $script:window.Height = $h
-}
-
-function Initialize-Overlay {
-    param($Process)
-
-    if ($script:overlayInitialized) { return }
-
-    try {
-        Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase -ErrorAction Stop
-
-        $espCSharp = @'
+    $espCSharp = @'
+#pragma warning disable CS0618
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -1017,6 +1029,18 @@ namespace EspNs
         public void AddItem(EspItem item)
         {
             if (item != null) _items.Add(item);
+        }
+
+        protected override Size MeasureOverride(Size availableSize)
+        {
+            double w = double.IsInfinity(availableSize.Width) ? 0 : availableSize.Width;
+            double h = double.IsInfinity(availableSize.Height) ? 0 : availableSize.Height;
+            return new Size(w, h);
+        }
+
+        protected override Size ArrangeOverride(Size finalSize)
+        {
+            return finalSize;
         }
 
         private FormattedText GetNameText(string name)
@@ -1119,13 +1143,72 @@ namespace EspNs
 }
 '@
 
-        if (-not ([System.Management.Automation.PSTypeName]'EspNs.EspOverlay').Type) {
-            try {
-                Add-Type -TypeDefinition $espCSharp -ReferencedAssemblies @('PresentationFramework', 'PresentationCore', 'WindowsBase', 'System.Xaml') -ErrorAction Stop
-            } catch {
-                Add-Type -TypeDefinition $espCSharp -ErrorAction Stop
-            }
+    $wanted = @('PresentationFramework', 'PresentationCore', 'WindowsBase', 'System.Xaml')
+    $loaded = [AppDomain]::CurrentDomain.GetAssemblies()
+
+    $refPaths = New-Object System.Collections.Generic.List[string]
+
+    foreach ($name in $wanted) {
+        $asm = $loaded | Where-Object { $_.GetName().Name -eq $name } | Select-Object -First 1
+        if ($asm -and $asm.Location) {
+            $refPaths.Add($asm.Location)
         }
+    }
+
+    if ($refPaths.Count -gt 0) {
+        try {
+            Add-Type -TypeDefinition $espCSharp -ReferencedAssemblies $refPaths.ToArray() -ErrorAction Stop
+            return
+        } catch { }
+    }
+
+    try {
+        Add-Type -TypeDefinition $espCSharp -ReferencedAssemblies $wanted -ErrorAction Stop
+        return
+    } catch { }
+
+    Add-Type -TypeDefinition $espCSharp -ErrorAction Stop
+}
+
+$script:overlayInitialized = $false
+$script:window = $null
+$script:overlayControl = $null
+
+function Sync-OverlayGeometry {
+    param($hwnd)
+
+    if (-not $script:window) { return }
+
+    $cr = New-Object Win32Helper+RECT
+    if (-not [Win32Helper]::GetClientRect($hwnd, [ref]$cr)) { return }
+
+    $pt = New-Object Win32Helper+POINT
+    if (-not [Win32Helper]::ClientToScreen($hwnd, [ref]$pt)) { return }
+
+    $dpi = [Win32Helper]::GetDpiForWindow($hwnd)
+    if ($dpi -eq 0) { $dpi = 96 }
+
+    $scale = $dpi / 96.0
+
+    $w = ($cr.Right - $cr.Left) / $scale
+    $h = ($cr.Bottom - $cr.Top) / $scale
+
+    if ($w -lt 50 -or $h -lt 50) { return }
+
+    $script:window.Left = $pt.X / $scale
+    $script:window.Top = $pt.Y / $scale
+    $script:window.Width = $w
+    $script:window.Height = $h
+}
+
+function Initialize-Overlay {
+    param($Process)
+
+    if ($script:overlayInitialized) { return }
+
+    try {
+        Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase -ErrorAction Stop
+        Add-EspOverlayType
 
         $script:window = New-Object System.Windows.Window
 
@@ -1180,7 +1263,7 @@ namespace EspNs
         Set-WindowExcludedFromCapture -Hwnd $hwnd
 
         $script:overlayInitialized = $true
-        Write-Host '[+] overlay up (single-pass renderer)' -ForegroundColor Green
+        Write-Host '[+] overlay up' -ForegroundColor Green
     } catch {
         Write-Host "[!] overlay init failed: $($_.Exception.Message)" -ForegroundColor Red
 
@@ -1217,6 +1300,7 @@ function Initialize-ClickGUI {
 
         $menuXaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Monitor"
         WindowStyle="None"
         AllowsTransparency="True"
@@ -1270,7 +1354,7 @@ function Initialize-ClickGUI {
         <StackPanel Margin="14,10,14,12">
 
             <Border x:Name="DragBar" Background="#01000000" Cursor="SizeAll" Padding="0,0,0,8">
-                <TextBlock Text="MONITOR | ZERO-TRACE"
+                <TextBlock Text="MONITOR"
                            Foreground="#4CAF50"
                            FontFamily="Segoe UI"
                            FontWeight="SemiBold"
@@ -1285,7 +1369,7 @@ function Initialize-ClickGUI {
             <CheckBox x:Name="DistToggle" Style="{StaticResource MonitorToggle}" Content="Show Distance" IsChecked="True"/>
             <CheckBox x:Name="HpTxtToggle" Style="{StaticResource MonitorToggle}" Content="Show Health Text" IsChecked="False"/>
 
-            <TextBlock Text="INSERT opens/closes | Settings lost on exit"
+            <TextBlock Text="INSERT opens/closes | exit: hold ]"
                        Foreground="#777777"
                        FontSize="10"
                        TextWrapping="Wrap"
@@ -1358,7 +1442,9 @@ function Initialize-ClickGUI {
             Set-WindowNoAltTab -Hwnd $hwnd
             Set-WindowExcludedFromCapture -Hwnd $hwnd
         } catch { }
-    } catch { }
+    } catch {
+        Write-Host "[!] click gui init failed: $($_.Exception.Message)" -ForegroundColor Red
+    }
 }
 
 function Update-Overlay {
@@ -1397,7 +1483,7 @@ function Update-Overlay {
     $sw = [single]$script:window.Width
     $sh = [single]$script:window.Height
 
-    if ($sw -lt 50 -or $sh -lt 50) { return }
+    if ([float]::IsNaN($sw) -or [float]::IsNaN($sh) -or $sw -lt 50 -or $sh -lt 50) { return }
 
     $localPos = $null
     $localPrim = [uint64]0
@@ -1410,7 +1496,6 @@ function Update-Overlay {
         $localPos = [RbxMem.Rbx]::ReadPosition($h, $localPrim, $posOff)
     }
 
-    # Read positions first.
     $items = New-Object System.Collections.Generic.List[object]
 
     foreach ($ent in $Cache.Entities) {
@@ -1428,7 +1513,6 @@ function Update-Overlay {
         return
     }
 
-    # Read matrix last, twice, use freshest.
     $vm = [RbxMem.Rbx]::ReadMatrix($h, $vmAddr)
     if ($null -eq $vm) { return }
 
@@ -1628,6 +1712,8 @@ while ($true) {
             if ($script:overlayInitialized -and $script:window) {
                 try { $script:window.Hide() } catch { }
             }
+
+            Clear-AllVisuals
         } else {
             try {
                 if (-not $connection -or $connection.Pid -ne $process.Id) {
@@ -1683,15 +1769,22 @@ while ($true) {
         } catch { }
     }
 
+    $dispatcher = $null
     if ($script:overlayInitialized -and $script:window) {
-        try {
-            $script:window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
-        } catch { }
+        $dispatcher = $script:window.Dispatcher
+    } elseif ($script:guiVisible -and $script:menuWindow) {
+        $dispatcher = $script:menuWindow.Dispatcher
     }
 
-    if ($script:guiVisible -and $script:menuWindow) {
+    if ($dispatcher) {
+        $priority = if ($script:guiVisible -and $script:menuWindow) {
+            [System.Windows.Threading.DispatcherPriority]::Input
+        } else {
+            [System.Windows.Threading.DispatcherPriority]::Render
+        }
+
         try {
-            $script:menuWindow.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Input)
+            [void]$dispatcher.Invoke([Action]{}, $priority)
         } catch { }
     }
 
