@@ -187,6 +187,8 @@ namespace RbxMem
             return Offsets.TryGetValue(key, out value) ? value : 0;
         }
 
+        public static bool HasOffset(string key) { return Offsets.ContainsKey(key); }
+
         public static string ReadName(IntPtr handle, ulong instance)
         {
             if (instance == 0) return null;
