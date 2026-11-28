@@ -6,6 +6,8 @@
     - Faster root-only ESP updates
     - Projection/distance-based scaling so far players do not become huge
     - DPI awareness + high resolution timer for tighter overlay sync
+    - Overlay/menu excluded from capture via DWMWA_EXCLUDED_FROM_CAPTURE
+    - Overlay/menu hidden from Alt+Tab via WS_EX_TOOLWINDOW / no WS_EX_APPWINDOW
 #>
 
 [CmdletBinding()]
@@ -161,12 +163,21 @@ public class Win32Helper {
     [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint uPeriod);
     [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint uPeriod);
 
+    [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
     public const int GWL_EXSTYLE = -20;
+
     public const int WS_EX_TRANSPARENT = 0x00000020;
     public const int WS_EX_LAYERED = 0x00080000;
     public const int WS_EX_NOACTIVATE = 0x08000000;
+    public const int WS_EX_TOOLWINDOW = 0x00000080;
+    public const int WS_EX_APPWINDOW = 0x00040000;
+
+    public const int DWMWA_EXCLUDED_FROM_CAPTURE = 17;
+
     public const int SW_HIDE = 0;
     public const int SW_SHOW = 5;
+
     public const int VK_OEM_6 = 0xDD;
     public const int VK_INSERT = 0x2D;
 }
@@ -198,6 +209,40 @@ if (-not [Environment]::Is64BitProcess) {
     Hold-Open '[!] need 64-bit PowerShell'
     Restore-Console
     exit 1
+}
+
+function Set-WindowExcludedFromCapture {
+    param([IntPtr]$Hwnd)
+
+    if ($Hwnd -eq [IntPtr]::Zero) { return }
+
+    try {
+        [int]$value = 1
+        [void][Win32Helper]::DwmSetWindowAttribute(
+            $Hwnd,
+            [Win32Helper]::DWMWA_EXCLUDED_FROM_CAPTURE,
+            [ref]$value,
+            4
+        )
+    } catch { }
+}
+
+function Set-WindowNoAltTab {
+    param([IntPtr]$Hwnd)
+
+    if ($Hwnd -eq [IntPtr]::Zero) { return }
+
+    try {
+        $ex = [Win32Helper]::GetWindowLong($Hwnd, [Win32Helper]::GWL_EXSTYLE)
+
+        # Tool windows are normally excluded from Alt+Tab.
+        $ex = $ex -bor [Win32Helper]::WS_EX_TOOLWINDOW
+
+        # Remove app window style just in case WPF/OS tries to include it.
+        $ex = $ex -band (-bnot [Win32Helper]::WS_EX_APPWINDOW)
+
+        [void][Win32Helper]::SetWindowLong($Hwnd, [Win32Helper]::GWL_EXSTYLE, $ex)
+    } catch { }
 }
 
 function Invoke-Watchdog {
@@ -980,24 +1025,25 @@ function Initialize-Overlay {
             Sync-OverlayGeometry -hwnd $hwnd
         }
 
-        $script:window.Show()
-
+        # Create handle before showing so we can hide it from Alt+Tab and capture.
         $helper = New-Object System.Windows.Interop.WindowInteropHelper($script:window)
-        $hwnd = $helper.Handle
+        $hwnd = $helper.EnsureHandle()
 
         if ($hwnd -eq [IntPtr]::Zero) {
             throw "Failed to get overlay window handle."
         }
 
         $ex = [Win32Helper]::GetWindowLong($hwnd, [Win32Helper]::GWL_EXSTYLE)
-        [Win32Helper]::SetWindowLong(
-            $hwnd,
-            [Win32Helper]::GWL_EXSTYLE,
-            $ex -bor [Win32Helper]::WS_EX_TRANSPARENT -bor [Win32Helper]::WS_EX_LAYERED
-        )
+        $ex = $ex -bor [Win32Helper]::WS_EX_TRANSPARENT -bor [Win32Helper]::WS_EX_LAYERED -bor [Win32Helper]::WS_EX_NOACTIVATE
+        [void][Win32Helper]::SetWindowLong($hwnd, [Win32Helper]::GWL_EXSTYLE, $ex)
+
+        Set-WindowNoAltTab -Hwnd $hwnd
+        Set-WindowExcludedFromCapture -Hwnd $hwnd
+
+        $script:window.Show()
 
         $script:overlayInitialized = $true
-        Write-Host '[+] overlay up (fast root ESP, projection scaling, dead-hide)' -ForegroundColor Green
+        Write-Host '[+] overlay up (fast root ESP, projection scaling, dead-hide, capture-excluded)' -ForegroundColor Green
     } catch {
         Write-Host "[!] overlay init failed: $($_.Exception.Message)" -ForegroundColor Red
 
@@ -1355,6 +1401,17 @@ function Initialize-ClickGUI {
                 if (-not (Test-AnyVisualEnabled)) { Clear-AllVisuals }
             })
         }
+
+        # Hide menu from Alt+Tab and capture before showing.
+        try {
+            $helper = New-Object System.Windows.Interop.WindowInteropHelper($script:menuWindow)
+            $hwnd = $helper.EnsureHandle()
+
+            if ($hwnd -ne [IntPtr]::Zero) {
+                Set-WindowNoAltTab -Hwnd $hwnd
+                Set-WindowExcludedFromCapture -Hwnd $hwnd
+            }
+        } catch { }
 
         Write-Host '[+] click gui initialized (Press INSERT to toggle)' -ForegroundColor Green
     } catch {
