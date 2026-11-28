@@ -278,7 +278,6 @@ namespace RbxMem
             return pos;
         }
 
-        // DEFINITIVE W2S: Tests both Standard and Transposed layouts automatically
         public static float[] WorldToScreen(IntPtr handle, ulong viewMatrixAddr, float[] worldPos, int screenWidth, int screenHeight, out string debugInfo)
         {
             debugInfo = "";
@@ -294,28 +293,27 @@ namespace RbxMem
             {
                 float x = vm[0] * worldPos[0] + vm[4] * worldPos[1] + vm[8] * worldPos[2] + vm[12];
                 float y = vm[1] * worldPos[0] + vm[5] * worldPos[1] + vm[9] * worldPos[2] + vm[13];
-                debugInfo = string.Format("STANDARD (W={0:F2})", w);
+                debugInfo = string.Format("STD (W={0:F2})", w);
                 return new float[] {
                     (screenWidth / 2f) + (x * (screenWidth / 2f) / w),
                     (screenHeight / 2f) - (y * (screenHeight / 2f) / w)
                 };
             }
 
-            // 2. Try Transposed Layout (Common in some Roblox updates/engines)
+            // 2. Try Transposed Layout (Confirmed working for your version)
             float wT = vm[12] * worldPos[0] + vm[13] * worldPos[1] + vm[14] * worldPos[2] + vm[15];
             if (wT > 0.01f)
             {
                 float x = vm[0] * worldPos[0] + vm[1] * worldPos[1] + vm[2] * worldPos[2] + vm[3];
                 float y = vm[4] * worldPos[0] + vm[5] * worldPos[1] + vm[6] * worldPos[2] + vm[7];
-                debugInfo = string.Format("TRANSPOSED (W={0:F2})", wT);
+                debugInfo = string.Format("TRANS (W={0:F2})", wT);
                 return new float[] {
                     (screenWidth / 2f) + (x * (screenWidth / 2f) / wT),
                     (screenHeight / 2f) - (y * (screenHeight / 2f) / wT)
                 };
             }
 
-            // 3. Both failed (Offset is likely wrong or reading garbage)
-            debugInfo = string.Format("FAILED (Std W={0:F2}, Trans W={1:F2})", w, wT);
+            debugInfo = string.Format("FAIL (Std W={0:F2}, Trans W={1:F2})", w, wT);
             return null;
         }
     }
@@ -483,7 +481,7 @@ $overlayInitialized = $false
 $window = $null
 $canvas = $null
 $playerEllipses = @{}
-$espDebugPrinted = $false
+$lastEspDebug = [datetime]::MinValue
 
 function Initialize-Overlay {
     param($Process)
@@ -511,18 +509,8 @@ function Initialize-Overlay {
         
         $window.Show()
         
-        $testRect = New-Object System.Windows.Shapes.Rectangle
-        $testRect.Width = 50
-        $testRect.Height = 50
-        $testRect.Fill = [System.Windows.Media.Brushes]::Red
-        $testRect.Stroke = [System.Windows.Media.Brushes]::White
-        $testRect.StrokeThickness = 2
-        [System.Windows.Controls.Canvas]::SetLeft($testRect, ($window.Width / 2) - 25)
-        [System.Windows.Controls.Canvas]::SetTop($testRect, ($window.Height / 2) - 25)
-        $null = $canvas.Children.Add($testRect)
-        
         $script:overlayInitialized = $true
-        Write-Host '[+] Overlay initialized (You should see a RED SQUARE in the center of your screen)' -ForegroundColor Green
+        Write-Host '[+] Overlay initialized and ready' -ForegroundColor Green
     } catch {
         Write-Host "[!] Failed to initialize overlay: $($_.Exception.Message)" -ForegroundColor Red
     }
@@ -571,23 +559,22 @@ function Update-Overlay {
                 $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $viewMatrixAddr, $rootPos, $window.Width, $window.Height, [ref]$debugInfo)
                 
                 if ($null -ne $screenPos) {
-                    if (-not $script:espDebugPrinted) { 
-                        Write-Host ('[DEBUG] W2S {0} for {1} | Screen X={2}, Y={3}' -f $debugInfo, $name, [math]::Round($screenPos[0]), [math]::Round($screenPos[1])) -ForegroundColor Green
-                        $script:espDebugPrinted = $true 
+                    # Throttle debug output to once per second to prove it's updating without spamming
+                    $nowDebug = Get-Date
+                    if (($nowDebug - $lastEspDebug).TotalSeconds -ge 1) {
+                        Write-Host ('[DEBUG] Updating {0} -> X={1}, Y={2} ({3})' -f $name, [math]::Round($screenPos[0]), [math]::Round($screenPos[1]), $debugInfo) -ForegroundColor Cyan
+                        $lastEspDebug = $nowDebug
                     }
+                    
                     if ($screenPos[0] -ge 0 -and $screenPos[0] -le $window.Width -and $screenPos[1] -ge 0 -and $screenPos[1] -le $window.Height) {
                         $activePlayers[$name] = $screenPos
-                    }
-                } else {
-                    if (-not $script:espDebugPrinted) { 
-                        Write-Host ('[DEBUG] W2S {0} for {1}' -f $debugInfo, $name) -ForegroundColor Red
-                        $script:espDebugPrinted = $true 
                     }
                 }
             }
         }
     }
     
+    # Remove old players
     foreach ($name in @($script:playerEllipses.Keys)) {
         if (-not $activePlayers.ContainsKey($name)) {
             $null = $canvas.Children.Remove($script:playerEllipses[$name])
@@ -595,6 +582,7 @@ function Update-Overlay {
         }
     }
     
+    # Add or update current players
     foreach ($name in $activePlayers.Keys) {
         $pos = $activePlayers[$name]
         $x = $pos[0] - 5
@@ -617,6 +605,12 @@ function Update-Overlay {
             $script:playerEllipses[$name] = $ellipse
         }
     }
+    
+    # Force WPF to repaint the canvas
+    try {
+        $canvas.InvalidateVisual()
+        $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
+    } catch { }
 }
 
 # Main Loop
@@ -647,7 +641,7 @@ while ($true) {
     try {
         if (-not $connection -or $connection.Pid -ne $process.Id) {
             if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
-            $connection = $null; $game = $null; $gameAnnounced = $false; $script:espDebugPrinted = $false
+            $connection = $null; $game = $null; $gameAnnounced = $false
             
             if (-not $connectFailed) {
                 $connection = Connect-Roblox -Process $process
@@ -675,12 +669,16 @@ while ($true) {
     } catch {
         Write-Host ("[!] {0}" -f $_.Exception.Message) -ForegroundColor Red
         if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
-        $connection = $null; $game = $null; $gameAnnounced = $false; $script:espDebugPrinted = $false
+        $connection = $null; $game = $null; $gameAnnounced = $false
         $connectFailed = $true
     }
 
     if (-not $NoOverlay -and $connection -and $game -and $overlayInitialized) {
-        try { Update-Overlay -Connection $connection -Game $game } catch { }
+        try { 
+            Update-Overlay -Connection $connection -Game $game 
+        } catch { 
+            Write-Host ("[!] Overlay update error: {0}" -f $_.Exception.Message) -ForegroundColor Red 
+        }
     }
 
     try {
