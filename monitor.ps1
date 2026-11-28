@@ -10,6 +10,7 @@
     - Added null-checks to prevent "null-valued expression" crashes.
     - Zero-trace cleanup: automatically deletes monitor.log and itself on exit.
     - EXPERIMENTAL: Clean, draggable Click GUI toggled via INSERT key with ESP dot toggle.
+      (Fixed taskbar flash and crash-on-open issues)
 #>
 
 [CmdletBinding()]
@@ -446,9 +447,9 @@ function Initialize-ClickGUI {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Monitor" WindowStyle="None" AllowsTransparency="True"
-        Background="Transparent" Topmost="True" ShowInTaskbar="False"
+        Background="Transparent" Topmost="True" ShowInTaskbar="False" ShowActivated="False"
         Width="180" Height="90" ResizeMode="NoResize">
-    <Border CornerRadius="8" Background="#E61E1E1E" BorderBrush="#3A3A3A" BorderThickness="1" MouseDown="Border_MouseDown">
+    <Border x:Name="MainBorder" CornerRadius="8" Background="#E61E1E1E" BorderBrush="#3A3A3A" BorderThickness="1">
         <StackPanel Margin="15, 10, 15, 10">
             <TextBlock Text="MONITOR" Foreground="#4CAF50" FontFamily="Segoe UI" FontWeight="SemiBold" FontSize="12" HorizontalAlignment="Center" Margin="0,0,0,8"/>
             <CheckBox x:Name="DotsToggle" Content="Show Player Dots" Foreground="White" FontFamily="Segoe UI" FontSize="13" IsChecked="True" Cursor="Hand">
@@ -483,24 +484,33 @@ function Initialize-ClickGUI {
         $r = (New-Object System.Xml.XmlNodeReader ([xml]$menuXaml))
         $script:menuWindow = [Windows.Markup.XamlReader]::Load($r)
         
-        if (-not $script:menuWindow) { throw "Click GUI failed to initialize." }
+        if (-not $script:menuWindow) { 
+            Write-Host "[!] Click GUI failed to initialize (null)." -ForegroundColor Red
+            return 
+        }
         
-        # Drag support
-        $script:menuWindow.Add_MouseDown({ param($s,$e) $script:menuWindow.DragMove() })
+        # Safe drag support
+        $script:menuWindow.Add_MouseLeftButtonDown({
+            param($sender, $e)
+            try { $script:menuWindow.DragMove() } catch {}
+        })
         
         # Toggle logic
         $dotsToggle = $script:menuWindow.FindName("DotsToggle")
-        $dotsToggle.Add_Checked({ $script:showDots = $true })
-        $dotsToggle.Add_Unchecked({ 
-            $script:showDots = $false
-            if ($canvas) { 
-                $canvas.Children.Clear()
-                $script:playerEllipses.Clear() 
-            }
-        })
+        if ($dotsToggle) {
+            $dotsToggle.Add_Checked({ $script:showDots = $true })
+            $dotsToggle.Add_Unchecked({ 
+                $script:showDots = $false
+                if ($script:canvas) { 
+                    $script:canvas.Children.Clear()
+                    $script:playerEllipses.Clear() 
+                }
+            })
+        }
         
         Write-Host '[+] click gui initialized (Press INSERT to toggle)' -ForegroundColor Green
     } catch {
+        # Caught locally to prevent triggering the global trap and exiting the script
         Write-Host "[!] click gui init failed: $($_.Exception.Message)" -ForegroundColor Red
     }
 }
@@ -577,7 +587,7 @@ while ($true) {
         $script:guiVisible = -not $script:guiVisible
         if ($script:guiVisible) {
             if (-not $script:menuWindow) { Initialize-ClickGUI }
-            $script:menuWindow.Show()
+            if ($script:menuWindow) { $script:menuWindow.Show() }
         } else {
             if ($script:menuWindow) { $script:menuWindow.Hide() }
         }
