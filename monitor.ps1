@@ -1,7 +1,7 @@
 <#
     monitor.ps1 - Roblox monitor with active Entity Overlay (ESP).
     Uses offsets from imtheo.lol exclusively.
-    Features: Camera-based W2S (no ViewMatrix dependency), uncapped FPS, click-through.
+    Features: ViewMatrix (TRANS layout) + Viewport correction, Uncapped FPS, Center-snap fail-safe.
 #>
 
 [CmdletBinding()]
@@ -289,68 +289,47 @@ namespace RbxMem
             return pos;
         }
 
-        // Build view-projection matrix from Camera position and rotation
-        public static float[] WorldToScreen(IntPtr handle, ulong cameraAddr, float[] worldPos, int screenWidth, int screenHeight)
+        // HYBRID W2S: Uses ViewMatrix (TRANS layout) + Camera Viewport for aspect ratio
+        public static float[] WorldToScreen(IntPtr handle, ulong viewMatrixAddr, ulong cameraAddr, float[] worldPos, int screenWidth, int screenHeight)
         {
-            // Read Camera Position (Vector3: 12 bytes)
-            byte[] posBytes = Mem.Bytes(handle, cameraAddr + OffsetOf("Camera.Position"), 12);
-            if (posBytes == null) return null;
-            float camX = BitConverter.ToSingle(posBytes, 0);
-            float camY = BitConverter.ToSingle(posBytes, 4);
-            float camZ = BitConverter.ToSingle(posBytes, 8);
-            
-            // Read Camera Rotation (Vector3: 12 bytes) - Euler angles in degrees
-            byte[] rotBytes = Mem.Bytes(handle, cameraAddr + OffsetOf("Camera.Rotation"), 12);
-            if (rotBytes == null) return null;
-            float pitch = BitConverter.ToSingle(rotBytes, 0) * (float)Math.PI / 180f;
-            float yaw = BitConverter.ToSingle(rotBytes, 4) * (float)Math.PI / 180f;
-            float roll = BitConverter.ToSingle(rotBytes, 8) * (float)Math.PI / 180f;
-            
-            // Read Viewport Size (Vector2: 8 bytes)
+            // Read Viewport Size to ensure correct aspect ratio
             byte[] vpBytes = Mem.Bytes(handle, cameraAddr + OffsetOf("Camera.ViewportSize"), 8);
             if (vpBytes == null) return null;
             float vpX = BitConverter.ToSingle(vpBytes, 0);
             float vpY = BitConverter.ToSingle(vpBytes, 4);
             
             if (vpX <= 10f || vpY <= 10f) return null;
+
+            byte[] vmBytes = Mem.Bytes(handle, viewMatrixAddr, 64);
+            if (vmBytes == null) return null;
             
-            // Calculate FOV from viewport aspect ratio (Roblox uses ~70 default FOV)
-            float fov = 70f * (float)Math.PI / 180f;
-            float aspect = vpX / vpY;
+            float[] vm = new float[16];
+            Buffer.BlockCopy(vmBytes, 0, vm, 0, 64);
+
+            // Use the TRANS layout that worked (W=24.94)
+            float w = vm[12] * worldPos[0] + vm[13] * worldPos[1] + vm[14] * worldPos[2] + vm[15];
             
-            // Transform world position to camera space
-            float dx = worldPos[0] - camX;
-            float dy = worldPos[1] - camY;
-            float dz = worldPos[2] - camZ;
-            
-            // Apply camera rotation (inverse transform)
-            float cosPitch = (float)Math.Cos(pitch);
-            float sinPitch = (float)Math.Sin(pitch);
-            float cosYaw = (float)Math.Cos(yaw);
-            float sinYaw = (float)Math.Sin(yaw);
-            
-            // Rotate around Y axis (yaw)
-            float x1 = dx * cosYaw - dz * sinYaw;
-            float z1 = dx * sinYaw + dz * cosYaw;
-            
-            // Rotate around X axis (pitch)
-            float y2 = dy * cosPitch - z1 * sinPitch;
-            float z2 = dy * sinPitch + z1 * cosPitch;
-            
-            // Check if behind camera
-            if (z2 <= 0.1f) return null;
-            
-            // Project to screen
-            float tanFov = (float)Math.Tan(fov / 2f);
-            float screenX = (vpX / 2f) + (x1 / (z2 * tanFov * aspect)) * (vpX / 2f);
-            float screenY = (vpY / 2f) - (y2 / (z2 * tanFov)) * (vpY / 2f);
-            
-            // Validate screen bounds
-            if (screenX >= -100 && screenX <= vpX + 100 && screenY >= -100 && screenY <= vpY + 100)
+            // STRICT CHECK: Prevents "shoved into middle" bug
+            if (w > 1.0f)
             {
-                return new float[] { screenX, screenY };
+                float x = vm[0] * worldPos[0] + vm[1] * worldPos[1] + vm[2] * worldPos[2] + vm[3];
+                float y = vm[4] * worldPos[0] + vm[5] * worldPos[1] + vm[6] * worldPos[2] + vm[7];
+                
+                // Fail-safe: If x and y are practically 0, the matrix read is likely returning 
+                // an identity/garbage matrix at certain angles. Returning null prevents the 
+                // "snapping to center of screen" bug.
+                if (Math.Abs(x) < 0.01f && Math.Abs(y) < 0.01f) return null;
+
+                float screenX = (vpX / 2f) + (x * (vpX / 2f) / w);
+                float screenY = (vpY / 2f) - (y * (vpY / 2f) / w);
+                
+                // Allow slight overflow for smooth edge entry/exit
+                if (screenX >= -50 && screenX <= vpX + 50 && screenY >= -50 && screenY <= vpY + 50)
+                {
+                    return new float[] { screenX, screenY };
+                }
             }
-            
+
             return null;
         }
     }
@@ -407,7 +386,8 @@ function Get-MissingOffsets {
     if (-not $NoOverlay) {
         $required += @(
             'Player.ModelInstance', 'BasePart.Primitive', 'Primitive.Position',
-            'Workspace.CurrentCamera', 'Camera.Position', 'Camera.Rotation', 'Camera.ViewportSize'
+            'VisualEngine.Pointer', 'VisualEngine.ViewMatrix',
+            'Workspace.CurrentCamera', 'Camera.ViewportSize'
         )
     }
     $missing = New-Object System.Collections.Generic.List[string]
@@ -554,7 +534,7 @@ function Initialize-Overlay {
         [Win32Helper]::SetWindowLong($hwnd, [Win32Helper]::GWL_EXSTYLE, $exStyle -bor [Win32Helper]::WS_EX_TRANSPARENT -bor [Win32Helper]::WS_EX_LAYERED)
         
         $script:overlayInitialized = $true
-        Write-Host '[+] Overlay initialized (Camera-based W2S, Uncapped FPS, 100% Click-Through)' -ForegroundColor Green
+        Write-Host '[+] Overlay initialized (ViewMatrix + Viewport, Uncapped FPS, 100% Click-Through)' -ForegroundColor Green
     } catch {
         Write-Host "[!] Failed to initialize overlay: $($_.Exception.Message)" -ForegroundColor Red
     }
@@ -573,9 +553,18 @@ function Update-Overlay {
     }
 
     $handle = $Connection.Handle
+    $vePtrOffset = [RbxMem.Rbx]::OffsetOf('VisualEngine.Pointer')
+    $viewMatrixOffset = [RbxMem.Rbx]::OffsetOf('VisualEngine.ViewMatrix')
+    
+    $viewMatrixAddr = 0
+    if ($vePtrOffset -gt 0) {
+        $vePtr = [RbxMem.Mem]::U64($handle, [uint64]$Connection.BaseAddress + $vePtrOffset)
+        if ($vePtr -gt 0) { $viewMatrixAddr = $vePtr + $viewMatrixOffset }
+    }
+
     $activePlayers = @{}
     
-    if ($Game -and $Game.Camera -gt 0 -and $Game.Players -gt 0) {
+    if ($viewMatrixAddr -gt 0 -and $Game -and $Game.Camera -gt 0 -and $Game.Players -gt 0) {
         foreach ($child in [RbxMem.Rbx]::Children($handle, $Game.Players)) {
             if ([RbxMem.Rbx]::ReadClass($handle, $child) -eq 'Player') {
                 $name = [RbxMem.Rbx]::ReadName($handle, $child)
@@ -588,7 +577,7 @@ function Update-Overlay {
                 $rootPos = [RbxMem.Rbx]::GetRootPosition($handle, $modelInstance)
                 if ($null -eq $rootPos) { continue }
                 
-                $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $Game.Camera, $rootPos, $window.Width, $window.Height)
+                $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $viewMatrixAddr, $Game.Camera, $rootPos, $window.Width, $window.Height)
                 
                 if ($null -ne $screenPos) {
                     $activePlayers[$name] = $screenPos
@@ -627,9 +616,9 @@ function Update-Overlay {
         }
     }
     
+    # Force immediate repaint WITHOUT blocking the loop
     try {
         $canvas.InvalidateVisual()
-        $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
     } catch { }
 }
 
@@ -714,6 +703,7 @@ while ($true) {
         }
     } catch { }
 
+    # TRUE UNCAPPED: 1ms sleep yields maximum possible frame tracking
     Start-Sleep -Milliseconds 1
 }
 
