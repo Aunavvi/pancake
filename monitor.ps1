@@ -1,14 +1,22 @@
 <#
     monitor.ps1 - Roblox Official Monitoring Tool.
     imtheo offsets. Client-rect + DPI anchoring. Cached entities + per-frame minimal reads = near-zero lag.
-    Distance-scaled dots.
-    Console hidden by default; all output goes to monitor.log. Use -ShowConsole for the old behavior.
-    Exit: hold ] for 800ms (tune with -ExitHoldMs).
 
-    MENU:
+    Visuals:
+    - Dots
+    - Boxes
+    - Names
+    - Health bars
+
+    Health:
+    - Built-in health check.
+    - Dead players disappear.
+    - Alive players reappear.
+
+    Menu:
     - INSERT opens/closes the menu.
     - Drag only the top MONITOR bar.
-    - Checkbox toggles player dots.
+    - Checkboxes toggle visuals.
 #>
 
 [CmdletBinding()]
@@ -44,11 +52,19 @@ $script:consoleWasVisible = $false
 $script:consoleHidden = $false
 $script:transcripting = $false
 
-# ---- MENU STATE ----
+# ---- MENU / VISUAL STATE ----
 $script:guiVisible = $false
-$script:showDots = $true
-$script:menuWindow = $null
 $script:insertWasPressed = $false
+$script:menuWindow = $null
+
+$script:showDots = $true
+$script:showBoxes = $true
+$script:showNames = $true
+$script:showHealth = $true
+
+# ---- HEALTH OFFSETS ----
+$script:healthOffset = [uint64]0
+$script:maxHealthOffset = [uint64]0
 
 function Write-Log {
     param([string]$Text, [string]$Colour = 'Gray')
@@ -275,10 +291,22 @@ namespace RbxMem
 
         public static byte[] Bytes(IntPtr h, ulong a, int len) {
             if (len <= 0 || len > 0x100000) return null;
+
             byte[] b = new byte[len];
             IntPtr r;
+
             if (!ReadProcessMemory(h, (IntPtr)(long)a, b, (IntPtr)len, out r)) return null;
+
             return b;
+        }
+
+        public static float Float(IntPtr h, ulong a) {
+            byte[] b = new byte[4];
+            IntPtr r;
+
+            if (!ReadProcessMemory(h, (IntPtr)(long)a, b, (IntPtr)4, out r)) return 0f;
+
+            return BitConverter.ToSingle(b, 0);
         }
 
         public static string ReadStdString(IntPtr h, ulong a, ulong lenOff) {
@@ -374,6 +402,7 @@ namespace RbxMem
             foreach (ulong c in Children(h, inst)) {
                 if (string.Equals(ReadClass(h, c), cls, StringComparison.Ordinal)) return c;
             }
+
             return 0;
         }
 
@@ -381,6 +410,7 @@ namespace RbxMem
             foreach (ulong c in Children(h, inst)) {
                 if (string.Equals(ReadName(h, c), name, StringComparison.Ordinal)) return c;
             }
+
             return 0;
         }
 
@@ -525,6 +555,112 @@ function Get-MissingOffsets {
     return $m
 }
 
+function Get-ExactOffset {
+    param([string[]]$Names)
+
+    foreach ($n in $Names) {
+        if ([RbxMem.Rbx]::HasOffset($n)) {
+            return [RbxMem.Rbx]::OffsetOf($n)
+        }
+    }
+
+    return [uint64]0
+}
+
+function Get-OffsetByKeyRegex {
+    param(
+        [string[]]$MatchPatterns,
+        [string[]]$ExcludePatterns = @()
+    )
+
+    foreach ($k in [RbxMem.Rbx]::Offsets.Keys) {
+        $matched = $false
+
+        foreach ($p in $MatchPatterns) {
+            if ($k -match $p) {
+                $matched = $true
+                break
+            }
+        }
+
+        if (-not $matched) { continue }
+
+        $excluded = $false
+
+        foreach ($p in $ExcludePatterns) {
+            if ($k -match $p) {
+                $excluded = $true
+                break
+            }
+        }
+
+        if (-not $excluded) {
+            return [RbxMem.Rbx]::Offsets[$k]
+        }
+    }
+
+    return [uint64]0
+}
+
+function Resolve-HealthOffsets {
+    # Current health
+    $script:healthOffset = Get-ExactOffset @(
+        'Humanoid.Health',
+        'Humanoid.CurrentHealth',
+        'Humanoid.HealthValue',
+        'Character.Health',
+        'Health'
+    )
+
+    if ($script:healthOffset -eq 0) {
+        $script:healthOffset = Get-OffsetByKeyRegex @(
+            'Humanoid.*Health',
+            'Character.*Health',
+            'CurrentHealth',
+            'HealthValue',
+            '^Health$'
+        ) @(
+            'Max',
+            'Maximum',
+            'MaxHealth',
+            'HealthMax',
+            'Distance'
+        )
+    }
+
+    # Max health, optional
+    $script:maxHealthOffset = Get-ExactOffset @(
+        'Humanoid.MaxHealth',
+        'Humanoid.HealthMax',
+        'Character.MaxHealth',
+        'Character.HealthMax',
+        'MaxHealth',
+        'HealthMax'
+    )
+
+    if ($script:maxHealthOffset -eq 0) {
+        $script:maxHealthOffset = Get-OffsetByKeyRegex @(
+            'Humanoid.*Max.*Health',
+            'Humanoid.*Health.*Max',
+            'Character.*Max.*Health',
+            'Character.*Health.*Max',
+            'MaxHealth',
+            'HealthMax',
+            'MaximumHealth'
+        )
+    }
+
+    if ($script:healthOffset -eq 0) {
+        Write-Host '[!] health offset not found; health bars and dead-player hiding disabled' -ForegroundColor Yellow
+    } else {
+        if ($script:maxHealthOffset -ne 0) {
+            Write-Host '[+] health offsets found: current + max' -ForegroundColor Green
+        } else {
+            Write-Host '[+] health offset found: current only, assuming 100 max' -ForegroundColor Green
+        }
+    }
+}
+
 $cachedOffsets = $null
 
 function Resolve-Offsets {
@@ -567,6 +703,8 @@ function Connect-Roblox {
     if ($missing.Count -gt 0) {
         throw ("Missing offsets: {0}" -f ($missing -join ', '))
     }
+
+    Resolve-HealthOffsets
 
     $h = [RbxMem.Mem]::Open($Process.Id)
     if ($h -eq [IntPtr]::Zero) {
@@ -638,26 +776,90 @@ function Rebuild-PlayerCache {
     $miOff = [RbxMem.Rbx]::OffsetOf('Player.ModelInstance')
     $bpOff = [RbxMem.Rbx]::OffsetOf('BasePart.Primitive')
 
+    $healthOff = $script:healthOffset
+    $maxOff = $script:maxHealthOffset
+
     foreach ($ch in [RbxMem.Rbx]::Children($h, $Game.Players)) {
         if ([RbxMem.Rbx]::ReadClass($h, $ch) -ne 'Player') { continue }
 
         $count++
+
         $name = [RbxMem.Rbx]::ReadName($h, $ch)
+        if ([string]::IsNullOrEmpty($name)) { $name = "Player" }
 
         if ($name -eq $Game.LocalName) { continue }
 
         $mi = [RbxMem.Mem]::U64($h, $ch + $miOff)
         if ($mi -eq 0) { continue }
 
-        $rp = [RbxMem.Rbx]::FindChild($h, $mi, 'HumanoidRootPart')
+        $rp = 0
+        $hum = 0
+
+        foreach ($part in [RbxMem.Rbx]::Children($h, $mi)) {
+            if ($rp -eq 0) {
+                $partName = [RbxMem.Rbx]::ReadName($h, $part)
+                if ($partName -eq 'HumanoidRootPart') {
+                    $rp = $part
+                }
+            }
+
+            if ($hum -eq 0) {
+                $partClass = [RbxMem.Rbx]::ReadClass($h, $part)
+                if ($partClass -eq 'Humanoid') {
+                    $hum = $part
+                }
+            }
+
+            if ($rp -ne 0 -and $hum -ne 0) {
+                break
+            }
+        }
+
         if ($rp -eq 0) { continue }
 
         $prim = [RbxMem.Mem]::U64($h, $rp + $bpOff)
         if ($prim -eq 0) { continue }
 
+        $hasHealth = $false
+        $health = 0.0
+        $maxHealth = 100.0
+
+        # Built-in health check.
+        if ($healthOff -ne 0) {
+            if ($hum -eq 0) {
+                # No Humanoid means not alive / not loaded.
+                continue
+            }
+
+            $health = [RbxMem.Mem]::Float($h, $hum + $healthOff)
+
+            if ([float]::IsNaN($health) -or $health -le 0) {
+                # Dead player: remove from overlay.
+                continue
+            }
+
+            if ($maxOff -ne 0) {
+                $maxHealth = [RbxMem.Mem]::Float($h, $hum + $maxOff)
+            }
+
+            if ([float]::IsNaN($maxHealth) -or $maxHealth -le 0) {
+                $maxHealth = 100.0
+            }
+
+            if ($health -gt $maxHealth) {
+                $maxHealth = $health
+            }
+
+            $hasHealth = $true
+        }
+
         $list.Add([pscustomobject]@{
             Name = $name
             Prim = $prim
+            Humanoid = $hum
+            HasHealth = $hasHealth
+            Health = $health
+            MaxHealth = $maxHealth
         })
     }
 
@@ -670,7 +872,7 @@ function Rebuild-PlayerCache {
 $script:overlayInitialized = $false
 $script:window = $null
 $script:canvas = $null
-$script:playerEllipses = @{}
+$script:playerVisuals = @{}
 
 $dotMinSize = 6.0
 $dotMaxSize = 14.0
@@ -765,7 +967,7 @@ function Initialize-Overlay {
         )
 
         $script:overlayInitialized = $true
-        Write-Host '[+] overlay up (cached entities, distance-scaled dots, per-frame pump)' -ForegroundColor Green
+        Write-Host '[+] overlay up (dots, boxes, names, health, dead-hide)' -ForegroundColor Green
     } catch {
         Write-Host "[!] overlay init failed: $($_.Exception.Message)" -ForegroundColor Red
 
@@ -774,6 +976,164 @@ function Initialize-Overlay {
             $script:window = $null
         }
     }
+}
+
+function Clear-AllVisuals {
+    if ($script:canvas) {
+        try { $script:canvas.Children.Clear() } catch { }
+    }
+
+    $script:playerVisuals.Clear()
+}
+
+function Remove-PlayerVisual {
+    param($vis)
+
+    if (-not $vis) { return }
+
+    foreach ($k in @('Dot', 'Box', 'Name', 'HealthBg', 'HealthFill')) {
+        if ($vis[$k]) {
+            try { $null = $script:canvas.Children.Remove($vis[$k]) } catch { }
+            $vis[$k] = $null
+        }
+    }
+}
+
+function Set-ElementVisible {
+    param($el, [bool]$show)
+
+    if (-not $el) { return }
+
+    if ($show) {
+        $el.Visibility = [System.Windows.Visibility]::Visible
+    } else {
+        $el.Visibility = [System.Windows.Visibility]::Collapsed
+    }
+}
+
+function Get-PlayerVisual {
+    param([string]$Name)
+
+    if (-not $script:playerVisuals.ContainsKey($Name)) {
+        $script:playerVisuals[$Name] = @{
+            Dot = $null
+            Box = $null
+            Name = $null
+            HealthBg = $null
+            HealthFill = $null
+        }
+    }
+
+    return $script:playerVisuals[$Name]
+}
+
+function Ensure-OverlayBrushes {
+    if (-not $script:brushGreen) {
+        $script:brushGreen = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb(76, 175, 80))
+    }
+
+    if (-not $script:brushYellow) {
+        $script:brushYellow = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb(255, 193, 7))
+    }
+
+    if (-not $script:brushRed) {
+        $script:brushRed = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb(244, 67, 54))
+    }
+
+    if (-not $script:brushHealthBg) {
+        $script:brushHealthBg = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromArgb(100, 0, 0, 0))
+    }
+}
+
+function Ensure-Dot {
+    param($vis)
+
+    if (-not $vis.Dot) {
+        $e = New-Object System.Windows.Shapes.Ellipse
+        $e.Fill = [System.Windows.Media.Brushes]::White
+        $e.Stroke = [System.Windows.Media.Brushes]::Black
+        [System.Windows.Controls.Canvas]::SetZIndex($e, 3)
+        $null = $script:canvas.Children.Add($e)
+        $vis.Dot = $e
+    }
+
+    return $vis.Dot
+}
+
+function Ensure-Box {
+    param($vis)
+
+    if (-not $vis.Box) {
+        $rc = New-Object System.Windows.Shapes.Rectangle
+        $rc.Stroke = [System.Windows.Media.Brushes]::White
+        $rc.StrokeThickness = 1.0
+        $rc.RadiusX = 2.0
+        $rc.RadiusY = 2.0
+        [System.Windows.Controls.Canvas]::SetZIndex($rc, 0)
+        $null = $script:canvas.Children.Add($rc)
+        $vis.Box = $rc
+    }
+
+    return $vis.Box
+}
+
+function Ensure-Name {
+    param($vis)
+
+    if (-not $vis.Name) {
+        $tb = New-Object System.Windows.Controls.TextBlock
+        $tb.Foreground = [System.Windows.Media.Brushes]::White
+        $tb.FontFamily = New-Object System.Windows.Media.FontFamily("Segoe UI")
+        $tb.FontWeight = [System.Windows.FontWeights]::SemiBold
+        $tb.FontSize = 11
+        [System.Windows.Controls.Canvas]::SetZIndex($tb, 4)
+        $null = $script:canvas.Children.Add($tb)
+        $vis.Name = $tb
+    }
+
+    return $vis.Name
+}
+
+function Ensure-HealthBg {
+    param($vis)
+
+    Ensure-OverlayBrushes
+
+    if (-not $vis.HealthBg) {
+        $rc = New-Object System.Windows.Shapes.Rectangle
+        $rc.Fill = $script:brushHealthBg
+        $rc.Stroke = [System.Windows.Media.Brushes]::Black
+        $rc.StrokeThickness = 0.5
+        $rc.RadiusX = 1.0
+        $rc.RadiusY = 1.0
+        [System.Windows.Controls.Canvas]::SetZIndex($rc, 1)
+        $null = $script:canvas.Children.Add($rc)
+        $vis.HealthBg = $rc
+    }
+
+    return $vis.HealthBg
+}
+
+function Ensure-HealthFill {
+    param($vis)
+
+    Ensure-OverlayBrushes
+
+    if (-not $vis.HealthFill) {
+        $rc = New-Object System.Windows.Shapes.Rectangle
+        $rc.Fill = $script:brushGreen
+        $rc.RadiusX = 1.0
+        $rc.RadiusY = 1.0
+        [System.Windows.Controls.Canvas]::SetZIndex($rc, 2)
+        $null = $script:canvas.Children.Add($rc)
+        $vis.HealthFill = $rc
+    }
+
+    return $vis.HealthFill
+}
+
+function Test-AnyVisualEnabled {
+    return ($script:showDots -or $script:showBoxes -or $script:showNames -or $script:showHealth)
 }
 
 function Initialize-ClickGUI {
@@ -790,9 +1150,49 @@ function Initialize-ClickGUI {
         Topmost="True"
         ShowInTaskbar="False"
         ShowActivated="False"
-        Width="200"
+        Width="210"
         SizeToContent="Height"
         ResizeMode="NoResize">
+    <Window.Resources>
+        <Style x:Key="MonitorToggle" TargetType="CheckBox">
+            <Setter Property="Margin" Value="0,4,0,0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <StackPanel Orientation="Horizontal" Cursor="Hand">
+                            <Border x:Name="ToggleBorder"
+                                    Width="36"
+                                    Height="18"
+                                    CornerRadius="9"
+                                    Background="#555555"
+                                    BorderThickness="0">
+                                <Ellipse x:Name="ToggleThumb"
+                                         Width="14"
+                                         Height="14"
+                                         Fill="White"
+                                         HorizontalAlignment="Left"
+                                         Margin="2,0,0,0"/>
+                            </Border>
+                            <TextBlock Text="{TemplateBinding Content}"
+                                       Foreground="White"
+                                       Margin="10,0,0,0"
+                                       VerticalAlignment="Center"
+                                       FontSize="13"/>
+                        </StackPanel>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="ToggleBorder" Property="Background" Value="#4CAF50"/>
+                                <Setter TargetName="ToggleThumb" Property="HorizontalAlignment" Value="Right"/>
+                                <Setter TargetName="ToggleThumb" Property="Margin" Value="0,0,2,0"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
     <Border CornerRadius="10" Background="#F21B1B1B" BorderBrush="#3A3A3A" BorderThickness="1">
         <StackPanel Margin="14,10,14,12">
 
@@ -806,56 +1206,43 @@ function Initialize-ClickGUI {
             </Border>
 
             <CheckBox x:Name="DotsToggle"
-                      Content="Show Player Dots"
+                      Style="{StaticResource MonitorToggle}"
+                      Content="Show Dots"
                       Foreground="White"
                       FontFamily="Segoe UI"
                       FontSize="13"
-                      IsChecked="True"
-                      Cursor="Hand">
-                <CheckBox.Style>
-                    <Style TargetType="CheckBox">
-                        <Setter Property="Template">
-                            <Setter.Value>
-                                <ControlTemplate TargetType="CheckBox">
-                                    <StackPanel Orientation="Horizontal" Cursor="Hand">
-                                        <Border x:Name="ToggleBorder"
-                                                Width="36"
-                                                Height="18"
-                                                CornerRadius="9"
-                                                Background="#555555"
-                                                BorderThickness="0">
-                                            <Ellipse x:Name="ToggleThumb"
-                                                     Width="14"
-                                                     Height="14"
-                                                     Fill="White"
-                                                     HorizontalAlignment="Left"
-                                                     Margin="2,0,0,0"/>
-                                        </Border>
-                                        <TextBlock Text="{TemplateBinding Content}"
-                                                   Foreground="White"
-                                                   Margin="10,0,0,0"
-                                                   VerticalAlignment="Center"
-                                                   FontSize="13"/>
-                                    </StackPanel>
-                                    <ControlTemplate.Triggers>
-                                        <Trigger Property="IsChecked" Value="True">
-                                            <Setter TargetName="ToggleBorder" Property="Background" Value="#4CAF50"/>
-                                            <Setter TargetName="ToggleThumb" Property="HorizontalAlignment" Value="Right"/>
-                                            <Setter TargetName="ToggleThumb" Property="Margin" Value="0,0,2,0"/>
-                                        </Trigger>
-                                    </ControlTemplate.Triggers>
-                                </ControlTemplate>
-                            </Setter.Value>
-                        </Setter>
-                    </Style>
-                </CheckBox.Style>
-            </CheckBox>
+                      IsChecked="True"/>
 
-            <TextBlock Text="INSERT opens/closes"
+            <CheckBox x:Name="BoxesToggle"
+                      Style="{StaticResource MonitorToggle}"
+                      Content="Show Boxes"
+                      Foreground="White"
+                      FontFamily="Segoe UI"
+                      FontSize="13"
+                      IsChecked="True"/>
+
+            <CheckBox x:Name="NamesToggle"
+                      Style="{StaticResource MonitorToggle}"
+                      Content="Show Names"
+                      Foreground="White"
+                      FontFamily="Segoe UI"
+                      FontSize="13"
+                      IsChecked="True"/>
+
+            <CheckBox x:Name="HealthToggle"
+                      Style="{StaticResource MonitorToggle}"
+                      Content="Show Health"
+                      Foreground="White"
+                      FontFamily="Segoe UI"
+                      FontSize="13"
+                      IsChecked="True"/>
+
+            <TextBlock Text="INSERT opens/closes | health check hides dead"
                        Foreground="#777777"
                        FontSize="10"
+                       TextWrapping="Wrap"
                        HorizontalAlignment="Center"
-                       Margin="0,8,0,0"/>
+                       Margin="0,10,0,0"/>
         </StackPanel>
     </Border>
 </Window>
@@ -869,7 +1256,7 @@ function Initialize-ClickGUI {
             return
         }
 
-        # Drag only from the title bar, not the whole window.
+        # Drag only from the title bar.
         $dragBar = $script:menuWindow.FindName("DragBar")
         if ($dragBar) {
             $dragBar.Add_MouseLeftButtonDown({
@@ -880,21 +1267,60 @@ function Initialize-ClickGUI {
             })
         }
 
-        # Dot toggle.
         $dotsToggle = $script:menuWindow.FindName("DotsToggle")
+        $boxesToggle = $script:menuWindow.FindName("BoxesToggle")
+        $namesToggle = $script:menuWindow.FindName("NamesToggle")
+        $healthToggle = $script:menuWindow.FindName("HealthToggle")
+
         if ($dotsToggle) {
+            $dotsToggle.IsChecked = $script:showDots
+
             $dotsToggle.Add_Checked({
                 $script:showDots = $true
             })
 
             $dotsToggle.Add_Unchecked({
                 $script:showDots = $false
+                if (-not (Test-AnyVisualEnabled)) { Clear-AllVisuals }
+            })
+        }
 
-                if ($script:canvas) {
-                    try { $script:canvas.Children.Clear() } catch { }
-                }
+        if ($boxesToggle) {
+            $boxesToggle.IsChecked = $script:showBoxes
 
-                $script:playerEllipses.Clear()
+            $boxesToggle.Add_Checked({
+                $script:showBoxes = $true
+            })
+
+            $boxesToggle.Add_Unchecked({
+                $script:showBoxes = $false
+                if (-not (Test-AnyVisualEnabled)) { Clear-AllVisuals }
+            })
+        }
+
+        if ($namesToggle) {
+            $namesToggle.IsChecked = $script:showNames
+
+            $namesToggle.Add_Checked({
+                $script:showNames = $true
+            })
+
+            $namesToggle.Add_Unchecked({
+                $script:showNames = $false
+                if (-not (Test-AnyVisualEnabled)) { Clear-AllVisuals }
+            })
+        }
+
+        if ($healthToggle) {
+            $healthToggle.IsChecked = $script:showHealth
+
+            $healthToggle.Add_Checked({
+                $script:showHealth = $true
+            })
+
+            $healthToggle.Add_Unchecked({
+                $script:showHealth = $false
+                if (-not (Test-AnyVisualEnabled)) { Clear-AllVisuals }
             })
         }
 
@@ -911,12 +1337,8 @@ function Update-Overlay {
         return
     }
 
-    # Menu toggle support.
-    if (-not $script:showDots) {
-        if ($script:canvas.Children.Count -gt 0) {
-            $script:canvas.Children.Clear()
-            $script:playerEllipses.Clear()
-        }
+    if (-not (Test-AnyVisualEnabled)) {
+        Clear-AllVisuals
         return
     }
 
@@ -951,45 +1373,149 @@ function Update-Overlay {
         if ($null -eq $rp) { continue }
 
         $sp = [RbxMem.Rbx]::WorldToScreen($h, $vmAddr, $rp, $sw, $sh)
-        if ($null -ne $sp) {
-            $active[$ent.Name] = $sp
-        }
-    }
+        if ($null -eq $sp) { continue }
 
-    foreach ($n in @($script:playerEllipses.Keys)) {
-        if (-not $active.ContainsKey($n)) {
-            $null = $script:canvas.Children.Remove($script:playerEllipses[$n])
-            $null = $script:playerEllipses.Remove($n)
-        }
-    }
+        $active[$ent.Name] = $true
 
-    foreach ($n in $active.Keys) {
-        $p = $active[$n]
+        $vis = Get-PlayerVisual -Name $ent.Name
 
-        $size = [math]::Max(
-            $dotMinSize,
-            [math]::Min($dotMaxSize, $dotScale / [math]::Sqrt([math]::Max(1.0, $p[2])))
-        )
+        $depth = [math]::Max(1.0, [single]$sp[2])
+        $dotSize = [math]::Max($dotMinSize, [math]::Min($dotMaxSize, $dotScale / [math]::Sqrt($depth)))
 
-        $x = $p[0] - $size / 2
-        $y = $p[1] - $size / 2
+        $boxH = [math]::Max(30.0, [math]::Min(160.0, $dotSize * 5.0))
+        $boxW = [math]::Max(16.0, $boxH * 0.55)
 
-        if ($script:playerEllipses.ContainsKey($n)) {
-            $e = $script:playerEllipses[$n]
+        $centerY = $sp[1] - ($boxH * 0.05)
+        $boxX = $sp[0] - ($boxW / 2.0)
+        $boxY = $centerY - ($boxH / 2.0)
+
+        # Dot
+        if ($script:showDots) {
+            $dot = Ensure-Dot $vis
+            Set-ElementVisible $dot $true
+
+            $dot.Width = $dotSize
+            $dot.Height = $dotSize
+            $dot.StrokeThickness = [math]::Max(0.75, $dotSize * 0.15)
+
+            [System.Windows.Controls.Canvas]::SetLeft($dot, $sp[0] - $dotSize / 2.0)
+            [System.Windows.Controls.Canvas]::SetTop($dot, $sp[1] - $dotSize / 2.0)
         } else {
-            $e = New-Object System.Windows.Shapes.Ellipse
-            $e.Fill = [System.Windows.Media.Brushes]::White
-            $e.Stroke = [System.Windows.Media.Brushes]::Black
-            $null = $script:canvas.Children.Add($e)
-            $script:playerEllipses[$n] = $e
+            Set-ElementVisible $vis.Dot $false
         }
 
-        $e.Width = $size
-        $e.Height = $size
-        $e.StrokeThickness = [math]::Max(0.75, $size * 0.15)
+        # Box
+        if ($script:showBoxes) {
+            $box = Ensure-Box $vis
+            Set-ElementVisible $box $true
 
-        [System.Windows.Controls.Canvas]::SetLeft($e, $x)
-        [System.Windows.Controls.Canvas]::SetTop($e, $y)
+            $box.Width = $boxW
+            $box.Height = $boxH
+
+            [System.Windows.Controls.Canvas]::SetLeft($box, $boxX)
+            [System.Windows.Controls.Canvas]::SetTop($box, $boxY)
+        } else {
+            Set-ElementVisible $vis.Box $false
+        }
+
+        # Name
+        if ($script:showNames) {
+            $nm = Ensure-Name $vis
+            Set-ElementVisible $nm $true
+
+            $nm.Text = $ent.Name
+            $nm.FontSize = [math]::Max(10.0, [math]::Min(15.0, $dotSize * 0.95))
+
+            $nameWidth = 0
+            try {
+                if ($nm.ActualWidth -gt 0) {
+                    $nameWidth = $nm.ActualWidth
+                }
+            } catch { }
+
+            if ($nameWidth -le 0) {
+                $nameWidth = $ent.Name.Length * ($nm.FontSize * 0.62)
+            }
+
+            if ($script:showBoxes) {
+                $nameY = $boxY - ($nm.FontSize + 5)
+            } else {
+                $nameY = $sp[1] - $dotSize - ($nm.FontSize + 6)
+            }
+
+            [System.Windows.Controls.Canvas]::SetLeft($nm, $sp[0] - $nameWidth / 2.0)
+            [System.Windows.Controls.Canvas]::SetTop($nm, $nameY)
+        } else {
+            Set-ElementVisible $vis.Name $false
+        }
+
+        # Health bar
+        if ($script:showHealth -and $ent.HasHealth) {
+            if ($script:showBoxes) {
+                $barH = $boxH
+                $barX = $boxX
+                $barY = $boxY
+            } else {
+                $barH = [math]::Max(24.0, $dotSize * 4.0)
+                $barX = $sp[0]
+                $barY = $sp[1] - ($barH / 2.0)
+            }
+
+            $barW = [math]::Max(2.5, $boxW * 0.06)
+
+            if ($script:showBoxes) {
+                $barX = $boxX - $barW - 3
+            } else {
+                $barX = $sp[0] - ($dotSize / 2.0) - $barW - 5
+            }
+
+            $max = [single]$ent.MaxHealth
+            if ($max -le 0) { $max = 100.0 }
+
+            $hp = [single]$ent.Health
+            if ($hp -lt 0) { $hp = 0.0 }
+            if ($hp -gt $max) { $max = $hp }
+
+            $pct = $hp / $max
+            if ($pct -lt 0) { $pct = 0 }
+            if ($pct -gt 1) { $pct = 1 }
+
+            $fillH = [math]::Max(0.0, $barH * $pct)
+
+            $bg = Ensure-HealthBg $vis
+            $fill = Ensure-HealthFill $vis
+
+            Set-ElementVisible $bg $true
+            Set-ElementVisible $fill $true
+
+            $bg.Width = $barW
+            $bg.Height = $barH
+            [System.Windows.Controls.Canvas]::SetLeft($bg, $barX)
+            [System.Windows.Controls.Canvas]::SetTop($bg, $barY)
+
+            $fill.Width = $barW
+            $fill.Height = $fillH
+            [System.Windows.Controls.Canvas]::SetLeft($fill, $barX)
+            [System.Windows.Controls.Canvas]::SetTop($fill, $barY + $barH - $fillH)
+
+            if ($pct -gt 0.5) {
+                $fill.Fill = $script:brushGreen
+            } elseif ($pct -gt 0.25) {
+                $fill.Fill = $script:brushYellow
+            } else {
+                $fill.Fill = $script:brushRed
+            }
+        } else {
+            Set-ElementVisible $vis.HealthBg $false
+            Set-ElementVisible $vis.HealthFill $false
+        }
+    }
+
+    foreach ($n in @($script:playerVisuals.Keys)) {
+        if (-not $active.ContainsKey($n)) {
+            Remove-PlayerVisual $script:playerVisuals[$n]
+            $script:playerVisuals.Remove($n)
+        }
     }
 
     $script:canvas.InvalidateVisual()
