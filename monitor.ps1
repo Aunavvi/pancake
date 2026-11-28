@@ -1,6 +1,6 @@
 <#
     monitor.ps1 - Roblox ESP overlay.
-    imtheo offsets. Window-space W2S (TRANS matrix). Per-frame dispatcher pump = smooth + live.
+    imtheo offsets. Window-space W2S (TRANS matrix). Clip-space Z check (no behind-camera dots).
 #>
 
 [CmdletBinding()]
@@ -180,22 +180,32 @@ namespace RbxMem
             float[] vm = new float[16];
             Buffer.BlockCopy(vb, 0, vm, 0, 64);
 
+            // TRANS layout (Primary)
             float w = vm[12] * wp[0] + vm[13] * wp[1] + vm[14] * wp[2] + vm[15];
             if (w > 0.01f)
             {
                 float x = vm[0] * wp[0] + vm[1] * wp[1] + vm[2] * wp[2] + vm[3];
                 float y = vm[4] * wp[0] + vm[5] * wp[1] + vm[6] * wp[2] + vm[7];
+                // CLIP-SPACE Z CHECK: Prevents dots from appearing when behind camera
+                float z = vm[8] * wp[0] + vm[9] * wp[1] + vm[10] * wp[2] + vm[11];
+                if (z < 0 || z > w) return null; 
+                
                 if (Math.Abs(x) < 0.005f && Math.Abs(y) < 0.005f) return null;
                 float sx = (sw / 2f) + (x * (sw / 2f) / w);
                 float sy = (sh / 2f) - (y * (sh / 2f) / w);
                 if (sx >= -50 && sx <= sw + 50 && sy >= -50 && sy <= sh + 50)
                     return new float[] { sx, sy };
             }
+            
+            // Standard layout (Fallback)
             float w2 = vm[3] * wp[0] + vm[7] * wp[1] + vm[11] * wp[2] + vm[15];
             if (w2 > 0.01f)
             {
                 float x = vm[0] * wp[0] + vm[4] * wp[1] + vm[8] * wp[2] + vm[12];
                 float y = vm[1] * wp[0] + vm[5] * wp[1] + vm[9] * wp[2] + vm[13];
+                float z = vm[2] * wp[0] + vm[6] * wp[1] + vm[10] * wp[2] + vm[14];
+                if (z < 0 || z > w2) return null;
+
                 if (Math.Abs(x) < 0.005f && Math.Abs(y) < 0.005f) return null;
                 float sx = (sw / 2f) + (x * (sw / 2f) / w2);
                 float sy = (sh / 2f) - (y * (sh / 2f) / w2);
