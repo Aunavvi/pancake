@@ -10,7 +10,7 @@
     - Added null-checks to prevent "null-valued expression" crashes.
     - Zero-trace cleanup: automatically deletes monitor.log and itself on exit.
     - EXPERIMENTAL: Clean, draggable Click GUI toggled via INSERT key with ESP dot toggle.
-      (Fixed taskbar flash and crash-on-open issues)
+      (Fixed taskbar flash AND ensured checkbox is fully clickable via WS_EX_NOACTIVATE)
 #>
 
 [CmdletBinding()]
@@ -118,6 +118,7 @@ public class Win32Helper {
     public const int GWL_EXSTYLE = -20;
     public const int WS_EX_TRANSPARENT = 0x00000020;
     public const int WS_EX_LAYERED = 0x00080000;
+    public const int WS_EX_NOACTIVATE = 0x08000000; // Allows clicks without stealing focus
     public const int SW_HIDE = 0;
     public const int SW_SHOW = 5;
     public const int VK_OEM_6 = 0xDD; // the ] key on US layouts
@@ -447,7 +448,7 @@ function Initialize-ClickGUI {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Monitor" WindowStyle="None" AllowsTransparency="True"
-        Background="Transparent" Topmost="True" ShowInTaskbar="False" ShowActivated="False"
+        Background="Transparent" Topmost="True" ShowInTaskbar="False"
         Width="180" Height="90" ResizeMode="NoResize">
     <Border x:Name="MainBorder" CornerRadius="8" Background="#E61E1E1E" BorderBrush="#3A3A3A" BorderThickness="1">
         <StackPanel Margin="15, 10, 15, 10">
@@ -489,6 +490,15 @@ function Initialize-ClickGUI {
             return 
         }
         
+        $script:menuWindow.Show()
+        
+        # Apply WS_EX_NOACTIVATE so it doesn't steal focus from Roblox (prevents taskbar flash), 
+        # but remains fully clickable (unlike WS_EX_TRANSPARENT which lets clicks pass through).
+        $helper = New-Object System.Windows.Interop.WindowInteropHelper($script:menuWindow)
+        $hwnd = $helper.Handle
+        $ex = [Win32Helper]::GetWindowLong($hwnd, [Win32Helper]::GWL_EXSTYLE)
+        [Win32Helper]::SetWindowLong($hwnd, [Win32Helper]::GWL_EXSTYLE, $ex -bor [Win32Helper]::WS_EX_NOACTIVATE)
+        
         # Safe drag support
         $script:menuWindow.Add_MouseLeftButtonDown({
             param($sender, $e)
@@ -510,7 +520,6 @@ function Initialize-ClickGUI {
         
         Write-Host '[+] click gui initialized (Press INSERT to toggle)' -ForegroundColor Green
     } catch {
-        # Caught locally to prevent triggering the global trap and exiting the script
         Write-Host "[!] click gui init failed: $($_.Exception.Message)" -ForegroundColor Red
     }
 }
