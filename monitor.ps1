@@ -1,6 +1,6 @@
 <#
     monitor.ps1 - Roblox ESP overlay.
-    imtheo offsets. Window-space W2S (TRANS matrix). Clip-space Z check (no behind-camera dots).
+    imtheo offsets. Window-space W2S. Geometric behind-camera check (no drifting dots).
 #>
 
 [CmdletBinding()]
@@ -173,12 +173,34 @@ namespace RbxMem
             return p;
         }
 
-        public static float[] WorldToScreen(IntPtr h, ulong vmAddr, float[] wp, int sw, int sh)
+        public static float[] WorldToScreen(IntPtr h, ulong vmAddr, ulong cameraAddr, float[] wp, int sw, int sh)
         {
             byte[] vb = Mem.Bytes(h, vmAddr, 64);
             if (vb == null) return null;
             float[] vm = new float[16];
             Buffer.BlockCopy(vb, 0, vm, 0, 64);
+
+            // Read Camera Position for geometric behind-camera check
+            byte[] cb = Mem.Bytes(h, cameraAddr + OffsetOf("Camera.Position"), 12);
+            if (cb == null) return null;
+            float cx = BitConverter.ToSingle(cb, 0);
+            float cy = BitConverter.ToSingle(cb, 4);
+            float cz = BitConverter.ToSingle(cb, 8);
+
+            // Vector from Camera to Player
+            float dx = wp[0] - cx;
+            float dy = wp[1] - cy;
+            float dz = wp[2] - cz;
+
+            // Camera Forward Vector (negative of the 3rd basis vector of the view matrix)
+            // This works for both Row-Major and Column-Major layouts
+            float fx = -vm[8];
+            float fy = -vm[9];
+            float fz = -vm[10];
+
+            // Dot product: if negative, player is strictly behind the camera
+            float dot = dx * fx + dy * fy + dz * fz;
+            if (dot < 0) return null;
 
             // TRANS layout (Primary)
             float w = vm[12] * wp[0] + vm[13] * wp[1] + vm[14] * wp[2] + vm[15];
@@ -186,10 +208,6 @@ namespace RbxMem
             {
                 float x = vm[0] * wp[0] + vm[1] * wp[1] + vm[2] * wp[2] + vm[3];
                 float y = vm[4] * wp[0] + vm[5] * wp[1] + vm[6] * wp[2] + vm[7];
-                // CLIP-SPACE Z CHECK: Prevents dots from appearing when behind camera
-                float z = vm[8] * wp[0] + vm[9] * wp[1] + vm[10] * wp[2] + vm[11];
-                if (z < 0 || z > w) return null; 
-                
                 if (Math.Abs(x) < 0.005f && Math.Abs(y) < 0.005f) return null;
                 float sx = (sw / 2f) + (x * (sw / 2f) / w);
                 float sy = (sh / 2f) - (y * (sh / 2f) / w);
@@ -203,9 +221,6 @@ namespace RbxMem
             {
                 float x = vm[0] * wp[0] + vm[4] * wp[1] + vm[8] * wp[2] + vm[12];
                 float y = vm[1] * wp[0] + vm[5] * wp[1] + vm[9] * wp[2] + vm[13];
-                float z = vm[2] * wp[0] + vm[6] * wp[1] + vm[10] * wp[2] + vm[14];
-                if (z < 0 || z > w2) return null;
-
                 if (Math.Abs(x) < 0.005f && Math.Abs(y) < 0.005f) return null;
                 float sx = (sw / 2f) + (x * (sw / 2f) / w2);
                 float sy = (sh / 2f) - (y * (sh / 2f) / w2);
@@ -239,7 +254,7 @@ function Get-OffsetTable {
 function Set-Offsets { param([System.Collections.IDictionary]$Table) $o=[RbxMem.Rbx]::Offsets; $o.Clear(); foreach ($k in $Table.Keys) { $o[$k]=[uint64]$Table[$k] } }
 function Get-MissingOffsets {
     $req=@('FakeDataModel.Pointer','FakeDataModel.RealDataModel','Instance.ChildrenStart','Instance.ChildrenEnd','Instance.ClassDescriptor','Instance.ClassName','Instance.NameContainer','Misc.StringLength','Player.LocalPlayer')
-    if (-not $NoOverlay) { $req+=@('Player.ModelInstance','BasePart.Primitive','Primitive.Position','VisualEngine.Pointer','VisualEngine.ViewMatrix') }
+    if (-not $NoOverlay) { $req+=@('Player.ModelInstance','BasePart.Primitive','Primitive.Position','VisualEngine.Pointer','VisualEngine.ViewMatrix','Workspace.CurrentCamera','Camera.Position') }
     $m=New-Object System.Collections.Generic.List[string]; foreach ($k in $req) { if (-not [RbxMem.Rbx]::HasOffset($k)) { $m.Add($k) } }
     return $m
 }
@@ -280,7 +295,9 @@ function Resolve-Game {
     if ($pl -eq 0) { return $null }
     $lp=[RbxMem.Mem]::U64($h,$pl+[RbxMem.Rbx]::OffsetOf('Player.LocalPlayer'))
     $pid2=[RbxMem.Mem]::U64($h,$dm+[RbxMem.Rbx]::OffsetOf('DataModel.PlaceId'))
-    return [pscustomobject]@{ DataModel=$dm; Players=$pl; LocalPlayer=$lp; LocalName=$(if($lp -ne 0){[RbxMem.Rbx]::ReadName($h,$lp)}else{$null}); PlaceId=$pid2 }
+    $ws=[RbxMem.Rbx]::FindChildByClass($h,$dm,'Workspace')
+    $cam= if ($ws -gt 0) { [RbxMem.Mem]::U64($h,$ws+[RbxMem.Rbx]::OffsetOf('Workspace.CurrentCamera')) } else { 0 }
+    return [pscustomobject]@{ DataModel=$dm; Players=$pl; Camera=$cam; LocalPlayer=$lp; LocalName=$(if($lp -ne 0){[RbxMem.Rbx]::ReadName($h,$lp)}else{$null}); PlaceId=$pid2 }
 }
 function Test-Game {
     param($Connection,$Game)
@@ -320,7 +337,7 @@ function Initialize-Overlay {
         $ex=[Win32Helper]::GetWindowLong($hwnd,[Win32Helper]::GWL_EXSTYLE)
         [Win32Helper]::SetWindowLong($hwnd,[Win32Helper]::GWL_EXSTYLE,$ex -bor [Win32Helper]::WS_EX_TRANSPARENT -bor [Win32Helper]::WS_EX_LAYERED)
         $script:overlayInitialized=$true
-        Write-Host '[+] overlay up (window-space, per-frame pump, click-through)' -ForegroundColor Green
+        Write-Host '[+] overlay up (geometric behind-camera check, per-frame pump, click-through)' -ForegroundColor Green
     } catch { Write-Host "[!] overlay init failed: $($_.Exception.Message)" -ForegroundColor Red }
 }
 
@@ -336,7 +353,7 @@ function Update-Overlay {
     $vmAddr=0
     if ($veOff -gt 0) { $ve=[RbxMem.Mem]::U64($h,[uint64]$Connection.BaseAddress+$veOff); if ($ve -gt 0) { $vmAddr=$ve+$vmOff } }
     $active=@{}
-    if ($vmAddr -gt 0 -and $Game -and $Game.Players -gt 0) {
+    if ($vmAddr -gt 0 -and $Game -and $Game.Camera -gt 0 -and $Game.Players -gt 0) {
         foreach ($ch in [RbxMem.Rbx]::Children($h,$Game.Players)) {
             if ([RbxMem.Rbx]::ReadClass($h,$ch) -ne 'Player') { continue }
             $name=[RbxMem.Rbx]::ReadName($h,$ch)
@@ -345,7 +362,7 @@ function Update-Overlay {
             if ($mi -eq 0) { continue }
             $rp=[RbxMem.Rbx]::GetRootPosition($h,$mi)
             if ($null -eq $rp) { continue }
-            $sp=[RbxMem.Rbx]::WorldToScreen($h,$vmAddr,$rp,[int]$window.Width,[int]$window.Height)
+            $sp=[RbxMem.Rbx]::WorldToScreen($h,$vmAddr,$Game.Camera,$rp,[int]$window.Width,[int]$window.Height)
             if ($null -ne $sp) { $active[$name]=$sp }
         }
     }
