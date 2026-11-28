@@ -1,6 +1,6 @@
 <#
     monitor.ps1 - Roblox ESP overlay.
-    imtheo offsets. Window-space W2S (TRANS matrix) + camera-space depth test (no behind-camera dots).
+    imtheo offsets. Window-space W2S. Matrix-based behind-camera culling.
 #>
 
 [CmdletBinding()]
@@ -173,44 +173,22 @@ namespace RbxMem
             return p;
         }
 
-        // Read camera position + rotation (Euler XYZ degrees) for a robust behind-camera test.
-        private static bool GetCamPosFwd(IntPtr h, ulong cam, out float[] pos, out float[] fwd)
+        public static float[] WorldToScreen(IntPtr h, ulong vmAddr, float[] wp, int sw, int sh)
         {
-            pos = null; fwd = null;
-            if (cam == 0) return false;
-            byte[] p = Mem.Bytes(h, cam + OffsetOf("Camera.Position"), 12);
-            byte[] r = Mem.Bytes(h, cam + OffsetOf("Camera.Rotation"), 12);
-            if (p == null || r == null) return false;
-            float px = BitConverter.ToSingle(p, 0), py = BitConverter.ToSingle(p, 4), pz = BitConverter.ToSingle(p, 8);
-            float rx = BitConverter.ToSingle(r, 0), ry = BitConverter.ToSingle(r, 4), rz = BitConverter.ToSingle(r, 8);
-            float pitch = rx * (float)Math.PI / 180f;
-            float yaw = ry * (float)Math.PI / 180f;
-            float cp = (float)Math.Cos(pitch), sp = (float)Math.Sin(pitch);
-            float cy = (float)Math.Cos(yaw), sy = (float)Math.Sin(yaw);
-            pos = new float[] { px, py, pz };
-            fwd = new float[] { cp * -sy, -sp, cp * cy };
-            return true;
-        }
-
-        public static float[] WorldToScreen(IntPtr h, ulong vmAddr, ulong camAddr, float[] wp, int sw, int sh)
-        {
-            // Robust behind-camera / depth test using camera position + look direction.
-            float[] cpos, cfwd;
-            if (GetCamPosFwd(h, camAddr, out cpos, out cfwd))
-            {
-                float vx = wp[0] - cpos[0], vy = wp[1] - cpos[1], vz = wp[2] - cpos[2];
-                float depth = vx * cfwd[0] + vy * cfwd[1] + vz * cfwd[2];
-                if (depth < 1f) return null; // behind camera or too close -> hide (kills center-drift)
-            }
-
             byte[] vb = Mem.Bytes(h, vmAddr, 64);
             if (vb == null) return null;
             float[] vm = new float[16];
             Buffer.BlockCopy(vb, 0, vm, 0, 64);
 
+            // TRANS layout (Primary)
             float w = vm[12] * wp[0] + vm[13] * wp[1] + vm[14] * wp[2] + vm[15];
             if (w > 0.01f)
             {
+                // MATRIX-BASED BEHIND-CAMERA CHECK
+                // Uses the Z-row of the matrix to determine if point is behind camera plane
+                float z_view = vm[8] * wp[0] + vm[9] * wp[1] + vm[10] * wp[2] + vm[11];
+                if (z_view > 0) return null; // Strictly behind camera
+
                 float x = vm[0] * wp[0] + vm[1] * wp[1] + vm[2] * wp[2] + vm[3];
                 float y = vm[4] * wp[0] + vm[5] * wp[1] + vm[6] * wp[2] + vm[7];
                 if (Math.Abs(x) < 0.005f && Math.Abs(y) < 0.005f) return null;
@@ -219,9 +197,14 @@ namespace RbxMem
                 if (sx >= -50 && sx <= sw + 50 && sy >= -50 && sy <= sh + 50)
                     return new float[] { sx, sy };
             }
+            
+            // Standard layout (Fallback)
             float w2 = vm[3] * wp[0] + vm[7] * wp[1] + vm[11] * wp[2] + vm[15];
             if (w2 > 0.01f)
             {
+                float z_view = vm[2] * wp[0] + vm[6] * wp[1] + vm[10] * wp[2] + vm[14];
+                if (z_view > 0) return null; // Strictly behind camera
+
                 float x = vm[0] * wp[0] + vm[4] * wp[1] + vm[8] * wp[2] + vm[12];
                 float y = vm[1] * wp[0] + vm[5] * wp[1] + vm[9] * wp[2] + vm[13];
                 if (Math.Abs(x) < 0.005f && Math.Abs(y) < 0.005f) return null;
@@ -257,7 +240,7 @@ function Get-OffsetTable {
 function Set-Offsets { param([System.Collections.IDictionary]$Table) $o=[RbxMem.Rbx]::Offsets; $o.Clear(); foreach ($k in $Table.Keys) { $o[$k]=[uint64]$Table[$k] } }
 function Get-MissingOffsets {
     $req=@('FakeDataModel.Pointer','FakeDataModel.RealDataModel','Instance.ChildrenStart','Instance.ChildrenEnd','Instance.ClassDescriptor','Instance.ClassName','Instance.NameContainer','Misc.StringLength','Player.LocalPlayer')
-    if (-not $NoOverlay) { $req+=@('Player.ModelInstance','BasePart.Primitive','Primitive.Position','VisualEngine.Pointer','VisualEngine.ViewMatrix','Workspace.CurrentCamera','Camera.Position','Camera.Rotation') }
+    if (-not $NoOverlay) { $req+=@('Player.ModelInstance','BasePart.Primitive','Primitive.Position','VisualEngine.Pointer','VisualEngine.ViewMatrix') }
     $m=New-Object System.Collections.Generic.List[string]; foreach ($k in $req) { if (-not [RbxMem.Rbx]::HasOffset($k)) { $m.Add($k) } }
     return $m
 }
@@ -294,13 +277,11 @@ function Resolve-Game {
     if ($fd -eq 0) { return $null }
     $dm=[RbxMem.Mem]::U64($h,$fd+[RbxMem.Rbx]::OffsetOf('FakeDataModel.RealDataModel'))
     if ($dm -eq 0 -or [RbxMem.Rbx]::ReadClass($h,$dm) -ne 'DataModel') { return $null }
-    $ws=[RbxMem.Rbx]::FindChildByClass($h,$dm,'Workspace')
-    $cam=0; if ($ws -ne 0) { $cam=[RbxMem.Mem]::U64($h,$ws+[RbxMem.Rbx]::OffsetOf('Workspace.CurrentCamera')) }
     $pl=[RbxMem.Rbx]::FindChildByClass($h,$dm,'Players')
     if ($pl -eq 0) { return $null }
     $lp=[RbxMem.Mem]::U64($h,$pl+[RbxMem.Rbx]::OffsetOf('Player.LocalPlayer'))
     $pid2=[RbxMem.Mem]::U64($h,$dm+[RbxMem.Rbx]::OffsetOf('DataModel.PlaceId'))
-    return [pscustomobject]@{ DataModel=$dm; Players=$pl; Camera=$cam; LocalPlayer=$lp; LocalName=$(if($lp -ne 0){[RbxMem.Rbx]::ReadName($h,$lp)}else{$null}); PlaceId=$pid2 }
+    return [pscustomobject]@{ DataModel=$dm; Players=$pl; LocalPlayer=$lp; LocalName=$(if($lp -ne 0){[RbxMem.Rbx]::ReadName($h,$lp)}else{$null}); PlaceId=$pid2 }
 }
 function Test-Game {
     param($Connection,$Game)
@@ -340,7 +321,7 @@ function Initialize-Overlay {
         $ex=[Win32Helper]::GetWindowLong($hwnd,[Win32Helper]::GWL_EXSTYLE)
         [Win32Helper]::SetWindowLong($hwnd,[Win32Helper]::GWL_EXSTYLE,$ex -bor [Win32Helper]::WS_EX_TRANSPARENT -bor [Win32Helper]::WS_EX_LAYERED)
         $script:overlayInitialized=$true
-        Write-Host '[+] overlay up (window-space, depth-culled, per-frame pump, click-through)' -ForegroundColor Green
+        Write-Host '[+] overlay up (matrix-based culling, per-frame pump, click-through)' -ForegroundColor Green
     } catch { Write-Host "[!] overlay init failed: $($_.Exception.Message)" -ForegroundColor Red }
 }
 
@@ -355,9 +336,8 @@ function Update-Overlay {
     $veOff=[RbxMem.Rbx]::OffsetOf('VisualEngine.Pointer'); $vmOff=[RbxMem.Rbx]::OffsetOf('VisualEngine.ViewMatrix')
     $vmAddr=0
     if ($veOff -gt 0) { $ve=[RbxMem.Mem]::U64($h,[uint64]$Connection.BaseAddress+$veOff); if ($ve -gt 0) { $vmAddr=$ve+$vmOff } }
-    $cam=$Game.Camera
     $active=@{}
-    if ($vmAddr -gt 0 -and $cam -gt 0 -and $Game -and $Game.Players -gt 0) {
+    if ($vmAddr -gt 0 -and $Game -and $Game.Players -gt 0) {
         foreach ($ch in [RbxMem.Rbx]::Children($h,$Game.Players)) {
             if ([RbxMem.Rbx]::ReadClass($h,$ch) -ne 'Player') { continue }
             $name=[RbxMem.Rbx]::ReadName($h,$ch)
@@ -366,7 +346,7 @@ function Update-Overlay {
             if ($mi -eq 0) { continue }
             $rp=[RbxMem.Rbx]::GetRootPosition($h,$mi)
             if ($null -eq $rp) { continue }
-            $sp=[RbxMem.Rbx]::WorldToScreen($h,$vmAddr,$cam,$rp,[int]$window.Width,[int]$window.Height)
+            $sp=[RbxMem.Rbx]::WorldToScreen($h,$vmAddr,$rp,[int]$window.Width,[int]$window.Height)
             if ($null -ne $sp) { $active[$name]=$sp }
         }
     }
