@@ -534,7 +534,9 @@ function Resolve-Offsets {
             @('CFrame', 'BasePart.CFrame'),
             @('ViewMatrix', 'VisualEngine.ViewMatrix'),
             @('FakeDataModelPointer', 'FakeDataModel.Pointer'),
+            @('FakeDataModelToDataModel', 'FakeDataModel.RealDataModel'),
             @('DataModelPtrToRealDataModel', 'FakeDataModel.RealDataModel'),
+            @('RenderToDataModel', 'FakeDataModel.RealDataModel'),
             @('Children', 'Instance.ChildrenStart'),
             @('ChildSize', 'Instance.ChildrenEnd'),
             @('ClassDescriptor', 'Instance.ClassDescriptor'),
@@ -582,26 +584,53 @@ function Connect-Roblox {
 function Resolve-Game {
     param($Connection)
     $handle = $Connection.Handle
-    $fakeDataModel = [RbxMem.Mem]::U64($handle, [uint64]$Connection.BaseAddress + [RbxMem.Rbx]::OffsetOf('FakeDataModel.Pointer'))
+    $fakePointerOffset = [RbxMem.Rbx]::OffsetOf('FakeDataModel.Pointer')
+    $realDataModelOffset = [RbxMem.Rbx]::OffsetOf('FakeDataModel.RealDataModel')
+    
+    $fakeDataModel = [RbxMem.Mem]::U64($handle, [uint64]$Connection.BaseAddress + $fakePointerOffset)
     if ($fakeDataModel -eq 0) { 
-        Write-Host '[.] Waiting for game to load (FakeDataModel not found)...' -ForegroundColor DarkGray
+        Write-Host "[.] FakeDataModel pointer is 0 (offset 0x$($fakePointerOffset.ToString('X')))" -ForegroundColor DarkGray
         return $null 
     }
     
-    $dataModel = [RbxMem.Mem]::U64($handle, $fakeDataModel + [RbxMem.Rbx]::OffsetOf('FakeDataModel.RealDataModel'))
+    Write-Host "[.] FakeDataModel: 0x$($fakeDataModel.ToString('X'))" -ForegroundColor DarkGray
+    Write-Host "[.] Trying RealDataModel offset: 0x$($realDataModelOffset.ToString('X'))" -ForegroundColor DarkGray
+    
+    $dataModel = [RbxMem.Mem]::U64($handle, $fakeDataModel + $realDataModelOffset)
+    Write-Host "[.] Read value at FakeDataModel+0x$($realDataModelOffset.ToString('X')): 0x$($dataModel.ToString('X'))" -ForegroundColor DarkGray
+    
     if ($dataModel -eq 0) { 
-        Write-Host '[.] Waiting for game to load (DataModel not found)...' -ForegroundColor DarkGray
-        return $null 
+        Write-Host "[.] RealDataModel pointer is 0 - trying alternative offsets..." -ForegroundColor Yellow
+        
+        # Try common alternative offsets
+        $altOffsets = @(0x198, 0x1A0, 0x1A8, 0x1B0, 0x1C0, 0x1C8)
+        foreach ($alt in $altOffsets) {
+            $testVal = [RbxMem.Mem]::U64($handle, $fakeDataModel + $alt)
+            if ($testVal -ne 0 -and $testVal -gt 0x10000) {
+                Write-Host "[.] Found potential DataModel at offset 0x$($alt.ToString('X')): 0x$($testVal.ToString('X'))" -ForegroundColor Cyan
+                $dataModel = $testVal
+                $realDataModelOffset = $alt
+                break
+            }
+        }
+        
+        if ($dataModel -eq 0) {
+            Write-Host "[.] Could not find RealDataModel" -ForegroundColor Red
+            return $null
+        }
     }
     
-    if ([RbxMem.Rbx]::ReadClass($handle, $dataModel) -ne 'DataModel') { 
-        Write-Host '[.] Waiting for game to load (invalid DataModel class)...' -ForegroundColor DarkGray
+    $className = [RbxMem.Rbx]::ReadClass($handle, $dataModel)
+    Write-Host "[.] DataModel class: $className" -ForegroundColor DarkGray
+    
+    if ($className -ne 'DataModel') { 
+        Write-Host "[.] Invalid DataModel class: $className" -ForegroundColor Red
         return $null 
     }
     
     $players = [RbxMem.Rbx]::FindChildByClass($handle, $dataModel, 'Players')
     if ($players -eq 0) { 
-        Write-Host '[.] Waiting for game to load (Players service not found)...' -ForegroundColor DarkGray
+        Write-Host "[.] Players service not found" -ForegroundColor DarkGray
         return $null 
     }
     
