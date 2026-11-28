@@ -286,7 +286,6 @@ namespace RbxMem
             float[] vm = new float[16];
             Buffer.BlockCopy(vmBytes, 0, vm, 0, 64);
 
-            // Standard W2S calculation
             float w = vm[3] * worldPos[0] + vm[7] * worldPos[1] + vm[11] * worldPos[2] + vm[15];
             if (w < 0.01f) return null;
 
@@ -297,16 +296,6 @@ namespace RbxMem
                 (screenWidth / 2f) + (x * (screenWidth / 2f) / w),
                 (screenHeight / 2f) - (y * (screenHeight / 2f) / w)
             };
-        }
-        
-        // Helper to get raw matrix for debugging
-        public static float[] GetViewMatrix(IntPtr handle, ulong viewMatrixAddr)
-        {
-            byte[] vmBytes = Mem.Bytes(handle, viewMatrixAddr, 64);
-            if (vmBytes == null) return null;
-            float[] vm = new float[16];
-            Buffer.BlockCopy(vmBytes, 0, vm, 0, 64);
-            return vm;
         }
     }
 }
@@ -474,6 +463,9 @@ $window = $null
 $canvas = $null
 $playerEllipses = @{}
 $espDebugPrinted = $false
+$espDebugPrinted2 = $false
+$espDebugPrinted3 = $false
+$espDebugPrinted4 = $false
 
 function Initialize-Overlay {
     param($Process)
@@ -501,7 +493,6 @@ function Initialize-Overlay {
         
         $window.Show()
         
-        # DRAW A TEST RED SQUARE TO PROVE THE OVERLAY IS VISIBLE
         $testRect = New-Object System.Windows.Shapes.Rectangle
         $testRect.Width = 50
         $testRect.Height = 50
@@ -555,7 +546,7 @@ function Update-Overlay {
                 
                 $rootPos = [RbxMem.Rbx]::GetRootPosition($handle, $modelInstance)
                 if ($null -eq $rootPos) { 
-                    if (-not $script:espDebugPrinted) { Write-Host "[DEBUG] Failed to get root position for $name" -ForegroundColor Yellow; $script:espDebugPrinted = $true }
+                    if (-not $script:espDebugPrinted) { Write-Host "[DEBUG] Failed to get root position for ${name}" -ForegroundColor Yellow; $script:espDebugPrinted = $true }
                     continue 
                 }
                 
@@ -565,20 +556,20 @@ function Update-Overlay {
                 
                 if ($null -ne $screenPos) {
                     if (-not $script:espDebugPrinted) { 
-                        Write-Host "[DEBUG] W2S Success for $name: Screen X=$([math]::Round($screenPos[0])), Y=$([math]::Round($screenPos[1])) (Bounds: $($window.Width)x$($window.Height))" -ForegroundColor Green
+                        Write-Host "[DEBUG] W2S Success for ${name}: Screen X=$([math]::Round($screenPos[0])), Y=$([math]::Round($screenPos[1])) (Bounds: $($window.Width)x$($window.Height))" -ForegroundColor Green
                         $script:espDebugPrinted = $true 
                     }
                     if ($screenPos[0] -ge 0 -and $screenPos[0] -le $window.Width -and $screenPos[1] -ge 0 -and $screenPos[1] -le $window.Height) {
                         $activePlayers[$name] = $screenPos
                     } else {
                         if (-not $script:espDebugPrinted2) {
-                            Write-Host "[DEBUG] W2S returned out-of-bounds for $name: X=$([math]::Round($screenPos[0])), Y=$([math]::Round($screenPos[1]))" -ForegroundColor Yellow
+                            Write-Host "[DEBUG] W2S returned out-of-bounds for ${name}: X=$([math]::Round($screenPos[0])), Y=$([math]::Round($screenPos[1]))" -ForegroundColor Yellow
                             $script:espDebugPrinted2 = $true
                         }
                     }
                 } else {
                     if (-not $script:espDebugPrinted3) { 
-                        Write-Host "[DEBUG] W2S returned NULL for $name (behind camera or invalid matrix)" -ForegroundColor Red
+                        Write-Host "[DEBUG] W2S returned NULL for ${name} (behind camera or invalid matrix)" -ForegroundColor Red
                         $script:espDebugPrinted3 = $true 
                     }
                 }
