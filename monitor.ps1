@@ -546,7 +546,10 @@ function Update-Overlay {
                 
                 $rootPos = [RbxMem.Rbx]::GetRootPosition($handle, $modelInstance)
                 if ($null -eq $rootPos) { 
-                    if (-not $script:espDebugPrinted) { Write-Host "[DEBUG] Failed to get root position for ${name}" -ForegroundColor Yellow; $script:espDebugPrinted = $true }
+                    if (-not $script:espDebugPrinted) { 
+                        Write-Host ('[DEBUG] Failed to get root position for {0}' -f $name) -ForegroundColor Yellow
+                        $script:espDebugPrinted = $true 
+                    }
                     continue 
                 }
                 
@@ -556,20 +559,20 @@ function Update-Overlay {
                 
                 if ($null -ne $screenPos) {
                     if (-not $script:espDebugPrinted) { 
-                        Write-Host "[DEBUG] W2S Success for ${name}: Screen X=$([math]::Round($screenPos[0])), Y=$([math]::Round($screenPos[1])) (Bounds: $($window.Width)x$($window.Height))" -ForegroundColor Green
+                        Write-Host ('[DEBUG] W2S Success for {0}: Screen X={1}, Y={2} (Bounds: {3}x{4})' -f $name, [math]::Round($screenPos[0]), [math]::Round($screenPos[1]), $window.Width, $window.Height) -ForegroundColor Green
                         $script:espDebugPrinted = $true 
                     }
                     if ($screenPos[0] -ge 0 -and $screenPos[0] -le $window.Width -and $screenPos[1] -ge 0 -and $screenPos[1] -le $window.Height) {
                         $activePlayers[$name] = $screenPos
                     } else {
                         if (-not $script:espDebugPrinted2) {
-                            Write-Host "[DEBUG] W2S returned out-of-bounds for ${name}: X=$([math]::Round($screenPos[0])), Y=$([math]::Round($screenPos[1]))" -ForegroundColor Yellow
+                            Write-Host ('[DEBUG] W2S returned out-of-bounds for {0}: X={1}, Y={2}' -f $name, [math]::Round($screenPos[0]), [math]::Round($screenPos[1])) -ForegroundColor Yellow
                             $script:espDebugPrinted2 = $true
                         }
                     }
                 } else {
                     if (-not $script:espDebugPrinted3) { 
-                        Write-Host "[DEBUG] W2S returned NULL for ${name} (behind camera or invalid matrix)" -ForegroundColor Red
+                        Write-Host ('[DEBUG] W2S returned NULL for {0} (behind camera or invalid matrix)' -f $name) -ForegroundColor Red
                         $script:espDebugPrinted3 = $true 
                     }
                 }
@@ -577,7 +580,7 @@ function Update-Overlay {
         }
     } else {
         if (-not $script:espDebugPrinted4) { 
-            Write-Host "[DEBUG] ViewMatrixAddr is 0 or Game/Players is invalid" -ForegroundColor Red
+            Write-Host '[DEBUG] ViewMatrixAddr is 0 or Game/Players is invalid' -ForegroundColor Red
             $script:espDebugPrinted4 = $true 
         }
     }
