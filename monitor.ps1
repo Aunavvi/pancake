@@ -190,9 +190,18 @@ namespace RbxMem
         public static string ReadName(IntPtr handle, ulong instance)
         {
             if (instance == 0) return null;
-            ulong nameOffset = OffsetOf("Instance.Name");
-            if (nameOffset == 0) return null;
-            return Mem.ReadStdString(handle, instance + nameOffset, StringLengthOffset);
+            // Use NameContainer -> Name chain (Name is 0x0 in imtheo dump)
+            ulong holderOffset = OffsetOf("Instance.NameContainer");
+            if (holderOffset != 0)
+            {
+                ulong holder = Mem.U64(handle, instance + holderOffset);
+                if (holder != 0)
+                {
+                    string held = Mem.ReadStdString(handle, holder + OffsetOf("Instance.Name"), StringLengthOffset);
+                    if (!string.IsNullOrEmpty(held)) return held;
+                }
+            }
+            return null;
         }
 
         public static string ReadClass(IntPtr handle, ulong instance)
@@ -250,13 +259,18 @@ namespace RbxMem
             ulong rootPart = FindChild(handle, modelInstance, "HumanoidRootPart");
             if (rootPart == 0) return null;
 
-            byte[] cframeBytes = Mem.Bytes(handle, rootPart + OffsetOf("BasePart.CFrame"), 12);
-            if (cframeBytes == null) return null;
+            // Read Primitive pointer from BasePart
+            ulong primitive = Mem.U64(handle, rootPart + OffsetOf("BasePart.Primitive"));
+            if (primitive == 0) return null;
+
+            // Read Position (Vector3, 12 bytes) from Primitive
+            byte[] posBytes = Mem.Bytes(handle, primitive + OffsetOf("Primitive.Position"), 12);
+            if (posBytes == null) return null;
 
             float[] pos = new float[3];
-            pos[0] = BitConverter.ToSingle(cframeBytes, 0);
-            pos[1] = BitConverter.ToSingle(cframeBytes, 4);
-            pos[2] = BitConverter.ToSingle(cframeBytes, 8);
+            pos[0] = BitConverter.ToSingle(posBytes, 0);
+            pos[1] = BitConverter.ToSingle(posBytes, 4);
+            pos[2] = BitConverter.ToSingle(posBytes, 8);
             
             if (pos[0] == 0f && pos[1] == 0f && pos[2] == 0f) return null;
             
@@ -296,7 +310,7 @@ try {
     throw
 }
 
-# Offsets - fetch from imtheo ONLY
+# Offsets
 function ConvertTo-OffsetValue {
     param([string]$Text)
     $trimmed = $Text.Trim()
@@ -327,6 +341,24 @@ function Set-Offsets {
     foreach ($key in $Table.Keys) { $offsets[$key] = [uint64]$Table[$key] }
 }
 
+function Get-MissingOffsets {
+    $required = @(
+        'FakeDataModel.Pointer', 'FakeDataModel.RealDataModel',
+        'Instance.ChildrenStart', 'Instance.ChildrenEnd',
+        'Instance.ClassDescriptor', 'Instance.ClassName',
+        'Instance.NameContainer', 'Misc.StringLength', 'Player.LocalPlayer'
+    )
+    if (-not $NoOverlay) {
+        $required += @(
+            'Player.ModelInstance', 'BasePart.Primitive', 'Primitive.Position',
+            'VisualEngine.Pointer', 'VisualEngine.ViewMatrix'
+        )
+    }
+    $missing = New-Object System.Collections.Generic.List[string]
+    foreach ($key in $required) { if (-not [RbxMem.Rbx]::HasOffset($key)) { $missing.Add($key) } }
+    return $missing
+}
+
 function Resolve-Offsets {
     try {
         Write-Host "[*] Fetching offsets from $OffsetsUrl..." -ForegroundColor Cyan
@@ -337,17 +369,6 @@ function Resolve-Offsets {
         $table = Get-OffsetTable -Text $text
         
         Write-Host "[+] Loaded $($table.Count) offsets from web" -ForegroundColor Green
-        
-        # Debug: show key offsets we're using
-        $keyOffsets = @('FakeDataModel.Pointer', 'FakeDataModel.RealDataModel', 'VisualEngine.Pointer', 'VisualEngine.ViewMatrix', 'BasePart.CFrame')
-        foreach ($key in $keyOffsets) {
-            if ($table.ContainsKey($key)) {
-                Write-Host "    $key = 0x$($table[$key].ToString('X'))" -ForegroundColor DarkGray
-            } else {
-                Write-Host "    $key = MISSING!" -ForegroundColor Red
-            }
-        }
-        
         return $table
     } catch {
         Write-Host "[!] Failed to fetch offsets: $($_.Exception.Message)" -ForegroundColor Red
@@ -361,7 +382,9 @@ function Connect-Roblox {
     $offsets = Resolve-Offsets
     Set-Offsets -Table $offsets
     
-    [uint32]$access = 0; [int]$errorCode = 0
+    $missing = @(Get-MissingOffsets)
+    if ($missing.Count -gt 0) { throw ("Missing offsets: {0}" -f ($missing -join ', ')) }
+    
     $handle = [RbxMem.Mem]::Open($Process.Id)
     if ($handle -eq [IntPtr]::Zero) { throw "OpenProcess failed" }
     
@@ -378,31 +401,13 @@ function Resolve-Game {
     $fakePointerOffset = [RbxMem.Rbx]::OffsetOf('FakeDataModel.Pointer')
     $realDataModelOffset = [RbxMem.Rbx]::OffsetOf('FakeDataModel.RealDataModel')
     
-    Write-Host "[.] Reading FakeDataModel at Base+0x$($fakePointerOffset.ToString('X'))..." -ForegroundColor DarkGray
     $fakeDataModel = [RbxMem.Mem]::U64($handle, [uint64]$Connection.BaseAddress + $fakePointerOffset)
-    Write-Host "[.] FakeDataModel pointer: 0x$($fakeDataModel.ToString('X'))" -ForegroundColor DarkGray
+    if ($fakeDataModel -eq 0) { return $null }
     
-    if ($fakeDataModel -eq 0 -or $fakeDataModel -lt 0x10000 -or $fakeDataModel -gt 0x7FFFFFFFFFFF) { 
-        Write-Host "[!] Invalid FakeDataModel pointer" -ForegroundColor Red
-        return $null 
-    }
-    
-    Write-Host "[.] Reading RealDataModel at FakeDataModel+0x$($realDataModelOffset.ToString('X'))..." -ForegroundColor DarkGray
     $dataModel = [RbxMem.Mem]::U64($handle, $fakeDataModel + $realDataModelOffset)
-    Write-Host "[.] RealDataModel pointer: 0x$($dataModel.ToString('X'))" -ForegroundColor DarkGray
+    if ($dataModel -eq 0) { return $null }
     
-    if ($dataModel -eq 0 -or $dataModel -lt 0x10000 -or $dataModel -gt 0x7FFFFFFFFFFF) { 
-        Write-Host "[!] Invalid RealDataModel pointer" -ForegroundColor Red
-        return $null 
-    }
-    
-    $className = [RbxMem.Rbx]::ReadClass($handle, $dataModel)
-    Write-Host "[.] DataModel class: $className" -ForegroundColor DarkGray
-    
-    if ($className -ne 'DataModel') { 
-        Write-Host "[!] Not a DataModel" -ForegroundColor Red
-        return $null 
-    }
+    if ([RbxMem.Rbx]::ReadClass($handle, $dataModel) -ne 'DataModel') { return $null }
     
     $players = [RbxMem.Rbx]::FindChildByClass($handle, $dataModel, 'Players')
     if ($players -eq 0) { return $null }
@@ -510,6 +515,7 @@ function Update-Overlay {
             if ([RbxMem.Rbx]::ReadClass($handle, $child) -eq 'Player') {
                 $name = [RbxMem.Rbx]::ReadName($handle, $child)
                 
+                # SKIP YOURSELF
                 if ($name -eq $Game.LocalName) { continue }
                 
                 $modelInstance = [RbxMem.Mem]::U64($handle, $child + [RbxMem.Rbx]::OffsetOf('Player.ModelInstance'))
@@ -518,6 +524,7 @@ function Update-Overlay {
                 $rootPos = [RbxMem.Rbx]::GetRootPosition($handle, $modelInstance)
                 if ($null -eq $rootPos) { continue }
                 
+                # Offset Y slightly to render "below feet" (-2.5 studs)
                 $rootPos[1] = $rootPos[1] - 2.5
                 
                 $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $viewMatrixAddr, $rootPos, $window.Width, $window.Height)
