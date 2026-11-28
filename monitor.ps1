@@ -6,8 +6,9 @@
     - Faster root-only ESP updates
     - Projection/distance-based scaling so far players do not become huge
     - DPI awareness + high resolution timer for tighter overlay sync
-    - Overlay/menu excluded from capture via DWMWA_EXCLUDED_FROM_CAPTURE
+    - WDA_EXCLUDEFROMCAPTURE via SetWindowDisplayAffinity
     - Overlay/menu hidden from Alt+Tab via WS_EX_TOOLWINDOW / no WS_EX_APPWINDOW
+    - Camera-drift fix: positions read first, freshest view matrix read last
 #>
 
 [CmdletBinding()]
@@ -160,6 +161,8 @@ public class Win32Helper {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 
+    [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
+
     [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint uPeriod);
     [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint uPeriod);
 
@@ -174,6 +177,10 @@ public class Win32Helper {
     public const int WS_EX_APPWINDOW = 0x00040000;
 
     public const int DWMWA_EXCLUDED_FROM_CAPTURE = 17;
+
+    public const uint WDA_NONE = 0x00000000;
+    public const uint WDA_MONITOR = 0x00000001;
+    public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
 
     public const int SW_HIDE = 0;
     public const int SW_SHOW = 5;
@@ -194,6 +201,14 @@ try { [void][Win32Helper]::SetProcessDPIAware() } catch { }
 
 # Improve 1ms sleep accuracy.
 try { [void][Win32Helper]::timeBeginPeriod(1) } catch { }
+
+# Reduce scheduling lag.
+try {
+    $self = Get-Process -Id $PID
+    if ($self.PriorityClass -ne 'High') {
+        $self.PriorityClass = 'High'
+    }
+} catch { }
 
 # ---- Hide console window as early as possible ----
 if (-not $ShowConsole) {
@@ -216,6 +231,15 @@ function Set-WindowExcludedFromCapture {
 
     if ($Hwnd -eq [IntPtr]::Zero) { return }
 
+    # Primary: SetWindowDisplayAffinity WDA_EXCLUDEFROMCAPTURE
+    try {
+        [void][Win32Helper]::SetWindowDisplayAffinity(
+            $Hwnd,
+            [Win32Helper]::WDA_EXCLUDEFROMCAPTURE
+        )
+    } catch { }
+
+    # Secondary: DWM capture exclusion (Windows 10 2004+)
     try {
         [int]$value = 1
         [void][Win32Helper]::DwmSetWindowAttribute(
@@ -1042,8 +1066,12 @@ function Initialize-Overlay {
 
         $script:window.Show()
 
+        # Re-apply after showing; some properties can be touched by WPF during first show.
+        Set-WindowNoAltTab -Hwnd $hwnd
+        Set-WindowExcludedFromCapture -Hwnd $hwnd
+
         $script:overlayInitialized = $true
-        Write-Host '[+] overlay up (fast root ESP, projection scaling, dead-hide, capture-excluded)' -ForegroundColor Green
+        Write-Host '[+] overlay up (fast root ESP, freshest-matrix camera sync, capture-excluded)' -ForegroundColor Green
     } catch {
         Write-Host "[!] overlay init failed: $($_.Exception.Message)" -ForegroundColor Red
 
@@ -1450,13 +1478,49 @@ function Update-Overlay {
 
     if ($vmAddr -eq 0) { return }
 
-    $vm = [RbxMem.Rbx]::ReadMatrix($h, $vmAddr)
-    if ($null -eq $vm) { return }
-
     $posOff = [RbxMem.Rbx]::OffsetOf('Primitive.Position')
 
     $sw = [single]$script:window.Width
     $sh = [single]$script:window.Height
+
+    # Local player position for distance sanity checking.
+    $localPos = $null
+    $localPrim = [uint64]0
+
+    if ($Cache.LocalPrim) {
+        $localPrim = [uint64]$Cache.LocalPrim
+    }
+
+    if ($localPrim -ne 0) {
+        $localPos = [RbxMem.Rbx]::ReadPosition($h, $localPrim, $posOff)
+    }
+
+    # ---- CAMERA DRIFT FIX ----
+    # Read all world positions FIRST, then read the view matrix LAST.
+    # This makes the camera matrix as fresh as possible relative to the positions.
+    $items = New-Object System.Collections.Generic.List[object]
+
+    foreach ($ent in $Cache.Entities) {
+        $rootPos = [RbxMem.Rbx]::ReadPosition($h, $ent.Prim, $posOff)
+        if ($null -eq $rootPos) { continue }
+
+        $items.Add([pscustomobject]@{
+            Ent = $ent
+            Pos = $rootPos
+        })
+    }
+
+    if ($items.Count -eq 0) {
+        Clear-AllVisuals
+        return
+    }
+
+    # Read matrix twice and use the second/freshest read.
+    $vm = [RbxMem.Rbx]::ReadMatrix($h, $vmAddr)
+    if ($null -eq $vm) { return }
+
+    $vm2 = [RbxMem.Rbx]::ReadMatrix($h, $vmAddr)
+    if ($null -ne $vm2) { $vm = $vm2 }
 
     # Vertical projection scale from the view/projection matrix.
     $projY = 0.0
@@ -1474,18 +1538,6 @@ function Update-Overlay {
         $projY = 0.0
     }
 
-    # Local player position for distance sanity checking.
-    $localPos = $null
-    $localPrim = [uint64]0
-
-    if ($Cache.LocalPrim) {
-        $localPrim = [uint64]$Cache.LocalPrim
-    }
-
-    if ($localPrim -ne 0) {
-        $localPos = [RbxMem.Rbx]::ReadPosition($h, $localPrim, $posOff)
-    }
-
     $active = @{}
 
     # Tuning. If boxes feel too tall/short, adjust this.
@@ -1496,9 +1548,9 @@ function Update-Overlay {
     $rootTopFraction = 0.42
     $rootBottomFraction = 0.58
 
-    foreach ($ent in $Cache.Entities) {
-        $rootPos = [RbxMem.Rbx]::ReadPosition($h, $ent.Prim, $posOff)
-        if ($null -eq $rootPos) { continue }
+    foreach ($item in $items) {
+        $ent = $item.Ent
+        $rootPos = $item.Pos
 
         $rootSp = [RbxMem.Rbx]::Project($vm, $rootPos, $sw, $sh)
         if ($null -eq $rootSp) { continue }
@@ -1728,6 +1780,16 @@ while ($true) {
 
             if ($script:menuWindow) {
                 $script:menuWindow.Show()
+
+                try {
+                    $helper = New-Object System.Windows.Interop.WindowInteropHelper($script:menuWindow)
+                    $hwnd = $helper.Handle
+
+                    if ($hwnd -ne [IntPtr]::Zero) {
+                        Set-WindowNoAltTab -Hwnd $hwnd
+                        Set-WindowExcludedFromCapture -Hwnd $hwnd
+                    }
+                } catch { }
             }
         } else {
             if ($script:menuWindow) {
