@@ -462,6 +462,7 @@ $overlayInitialized = $false
 $window = $null
 $canvas = $null
 $playerEllipses = @{}
+$espDebugPrinted = $false
 
 function Initialize-Overlay {
     param($Process)
@@ -488,8 +489,20 @@ function Initialize-Overlay {
         $window.Height = $rect.Bottom - $rect.Top
         
         $window.Show()
+        
+        # DRAW A TEST RED SQUARE TO PROVE THE OVERLAY IS VISIBLE
+        $testRect = New-Object System.Windows.Shapes.Rectangle
+        $testRect.Width = 50
+        $testRect.Height = 50
+        $testRect.Fill = [System.Windows.Media.Brushes]::Red
+        $testRect.Stroke = [System.Windows.Media.Brushes]::White
+        $testRect.StrokeThickness = 2
+        [System.Windows.Controls.Canvas]::SetLeft($testRect, ($window.Width / 2) - 25)
+        [System.Windows.Controls.Canvas]::SetTop($testRect, ($window.Height / 2) - 25)
+        $null = $canvas.Children.Add($testRect)
+        
         $script:overlayInitialized = $true
-        Write-Host '[+] Overlay initialized' -ForegroundColor Green
+        Write-Host '[+] Overlay initialized (You should see a RED SQUARE in the center of your screen)' -ForegroundColor Green
     } catch {
         Write-Host "[!] Failed to initialize overlay: $($_.Exception.Message)" -ForegroundColor Red
     }
@@ -530,22 +543,30 @@ function Update-Overlay {
                 if ($modelInstance -eq 0) { continue }
                 
                 $rootPos = [RbxMem.Rbx]::GetRootPosition($handle, $modelInstance)
-                if ($null -eq $rootPos) { continue }
+                if ($null -eq $rootPos) { 
+                    if (-not $script:espDebugPrinted) { Write-Host "[DEBUG] Failed to get root position for $name" -ForegroundColor Yellow; $script:espDebugPrinted = $true }
+                    continue 
+                }
                 
                 $rootPos[1] = $rootPos[1] - 2.5
                 
                 $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $viewMatrixAddr, $rootPos, $window.Width, $window.Height)
                 if ($null -ne $screenPos -and $screenPos[0] -ge 0 -and $screenPos[0] -le $window.Width -and $screenPos[1] -ge 0 -and $screenPos[1] -le $window.Height) {
                     $activePlayers[$name] = $screenPos
+                    if (-not $script:espDebugPrinted) { Write-Host "[DEBUG] Found player $name at screen pos X:$([math]::Round($screenPos[0])), Y:$([math]::Round($screenPos[1]))" -ForegroundColor Green; $script:espDebugPrinted = $true }
+                } else {
+                    if (-not $script:espDebugPrinted) { Write-Host "[DEBUG] Player $name is off-screen or W2S failed" -ForegroundColor Yellow; $script:espDebugPrinted = $true }
                 }
             }
         }
+    } else {
+        if (-not $script:espDebugPrinted) { Write-Host "[DEBUG] ViewMatrixAddr is 0 or Game/Players is invalid" -ForegroundColor Red; $script:espDebugPrinted = $true }
     }
     
     foreach ($name in @($script:playerEllipses.Keys)) {
         if (-not $activePlayers.ContainsKey($name)) {
-            $canvas.Children.Remove($script:playerEllipses[$name])
-            $script:playerEllipses.Remove($name)
+            $null = $canvas.Children.Remove($script:playerEllipses[$name])
+            $null = $script:playerEllipses.Remove($name)
         }
     }
     
@@ -564,10 +585,10 @@ function Update-Overlay {
             $ellipse.Height = 10
             $ellipse.Fill = [System.Windows.Media.Brushes]::White
             $ellipse.Stroke = [System.Windows.Media.Brushes]::Black
-            $ellipse.StrokeThickness = 1
+            $ellipse.StrokeThickness = 2
             [System.Windows.Controls.Canvas]::SetLeft($ellipse, $x)
             [System.Windows.Controls.Canvas]::SetTop($ellipse, $y)
-            $canvas.Children.Add($ellipse)
+            $null = $canvas.Children.Add($ellipse)
             $script:playerEllipses[$name] = $ellipse
         }
     }
@@ -601,7 +622,7 @@ while ($true) {
     try {
         if (-not $connection -or $connection.Pid -ne $process.Id) {
             if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
-            $connection = $null; $game = $null; $gameAnnounced = $false
+            $connection = $null; $game = $null; $gameAnnounced = $false; $script:espDebugPrinted = $false
             
             if (-not $connectFailed) {
                 $connection = Connect-Roblox -Process $process
@@ -629,7 +650,7 @@ while ($true) {
     } catch {
         Write-Host ("[!] {0}" -f $_.Exception.Message) -ForegroundColor Red
         if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
-        $connection = $null; $game = $null; $gameAnnounced = $false
+        $connection = $null; $game = $null; $gameAnnounced = $false; $script:espDebugPrinted = $false
         $connectFailed = $true
     }
 
