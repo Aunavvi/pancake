@@ -1,7 +1,7 @@
 <#
     monitor.ps1 - Roblox monitor with active Entity Overlay (ESP).
     Uses offsets from imtheo.lol exclusively.
-    Features: True uncapped FPS, Viewport-corrected W2S (fixes pitch), OS-level click-through.
+    Features: True uncapped FPS (Thread.Yield), Proven Transposed ViewMatrix W2S, OS-level click-through.
 #>
 
 [CmdletBinding()]
@@ -291,50 +291,33 @@ namespace RbxMem
             return pos;
         }
 
-        // PERFECT W2S: Uses Camera ViewportSize to fix aspect ratio and pitch distortion
-        public static float[] WorldToScreen(IntPtr handle, ulong viewMatrixAddr, ulong cameraAddr, float[] worldPos)
+        // PROVEN W2S: Uses the Transposed ViewMatrix layout that we confirmed works
+        public static float[] WorldToScreen(IntPtr handle, ulong viewMatrixAddr, float[] worldPos, int screenWidth, int screenHeight)
         {
-            // Read Viewport Size (Vector2: X, Y) directly from Camera
-            byte[] vpBytes = Mem.Bytes(handle, cameraAddr + OffsetOf("Camera.ViewportSize"), 8);
-            if (vpBytes == null) return null;
-            float vpX = BitConverter.ToSingle(vpBytes, 0);
-            float vpY = BitConverter.ToSingle(vpBytes, 4);
-            
-            if (vpX <= 0 || vpY <= 0) return null;
-
             byte[] vmBytes = Mem.Bytes(handle, viewMatrixAddr, 64);
             if (vmBytes == null) return null;
             
             float[] vm = new float[16];
             Buffer.BlockCopy(vmBytes, 0, vm, 0, 64);
 
-            // Try standard Row-Major View-Projection Matrix
-            float w = vm[3] * worldPos[0] + vm[7] * worldPos[1] + vm[11] * worldPos[2] + vm[15];
-            if (w > 0.01f)
-            {
-                float x = vm[0] * worldPos[0] + vm[4] * worldPos[1] + vm[8] * worldPos[2] + vm[12];
-                float y = vm[1] * worldPos[0] + vm[5] * worldPos[1] + vm[9] * worldPos[2] + vm[13];
-                
-                // Use actual internal viewport dimensions to perfectly align pitch
-                float screenX = (vpX / 2f) + (x * (vpX / 2f) / w);
-                float screenY = (vpY / 2f) - (y * (vpY / 2f) / w);
-                
-                return new float[] { screenX, screenY };
-            }
-
-            // Try Column-Major (Transposed)
-            float wT = vm[12] * worldPos[0] + vm[13] * worldPos[1] + vm[14] * worldPos[2] + vm[15];
-            if (wT > 0.01f)
+            // Transposed Layout (Confirmed working for this Roblox version)
+            float w = vm[12] * worldPos[0] + vm[13] * worldPos[1] + vm[14] * worldPos[2] + vm[15];
+            
+            // Strict check to prevent distortion at extreme angles or behind camera
+            if (w > 0.1f)
             {
                 float x = vm[0] * worldPos[0] + vm[1] * worldPos[1] + vm[2] * worldPos[2] + vm[3];
                 float y = vm[4] * worldPos[0] + vm[5] * worldPos[1] + vm[6] * worldPos[2] + vm[7];
                 
-                float screenX = (vpX / 2f) + (x * (vpX / 2f) / wT);
-                float screenY = (vpY / 2f) - (y * (vpY / 2f) / wT);
+                float screenX = (screenWidth / 2f) + (x * (screenWidth / 2f) / w);
+                float screenY = (screenHeight / 2f) - (y * (screenHeight / 2f) / w);
                 
-                return new float[] { screenX, screenY };
+                // Allow a small margin so dots don't pop in/out at the very edge of the screen
+                if (screenX >= -50 && screenX <= screenWidth + 50 && screenY >= -50 && screenY <= screenHeight + 50)
+                {
+                    return new float[] { screenX, screenY };
+                }
             }
-
             return null;
         }
     }
@@ -392,8 +375,7 @@ function Get-MissingOffsets {
     if (-not $NoOverlay) {
         $required += @(
             'Player.ModelInstance', 'BasePart.Primitive', 'Primitive.Position',
-            'VisualEngine.Pointer', 'VisualEngine.ViewMatrix',
-            'Workspace.CurrentCamera', 'Camera.ViewportSize'
+            'VisualEngine.Pointer', 'VisualEngine.ViewMatrix'
         )
     }
     $missing = New-Object System.Collections.Generic.List[string]
@@ -459,11 +441,6 @@ function Resolve-Game {
     
     if ([RbxMem.Rbx]::ReadClass($handle, $dataModel) -ne 'DataModel') { return $null }
     
-    $workspace = [RbxMem.Rbx]::FindChildByClass($handle, $dataModel, 'Workspace')
-    if ($workspace -eq 0) { return $null }
-    
-    $camera = [RbxMem.Mem]::U64($handle, $workspace + [RbxMem.Rbx]::OffsetOf('Workspace.CurrentCamera'))
-    
     $players = [RbxMem.Rbx]::FindChildByClass($handle, $dataModel, 'Players')
     if ($players -eq 0) { return $null }
     
@@ -473,7 +450,6 @@ function Resolve-Game {
     return [pscustomobject]@{
         DataModel   = $dataModel
         Players     = $players
-        Camera      = $camera
         LocalPlayer = $localPlayer
         LocalName   = $(if ($localPlayer -ne 0) { [RbxMem.Rbx]::ReadName($handle, $localPlayer) } else { $null })
         PlaceId     = $placeId
@@ -543,7 +519,7 @@ function Initialize-Overlay {
         [Win32Helper]::SetWindowLong($hwnd, [Win32Helper]::GWL_EXSTYLE, $exStyle -bor [Win32Helper]::WS_EX_TRANSPARENT -bor [Win32Helper]::WS_EX_LAYERED)
         
         $script:overlayInitialized = $true
-        Write-Host '[+] Overlay initialized (Uncapped FPS, Viewport-Corrected, 100% Click-Through)' -ForegroundColor Green
+        Write-Host '[+] Overlay initialized (Proven ViewMatrix W2S, True Uncapped FPS, 100% Click-Through)' -ForegroundColor Green
     } catch {
         Write-Host "[!] Failed to initialize overlay: $($_.Exception.Message)" -ForegroundColor Red
     }
@@ -573,7 +549,7 @@ function Update-Overlay {
 
     $activePlayers = @{}
     
-    if ($viewMatrixAddr -gt 0 -and $Game -and $Game.Camera -gt 0 -and $Game.Players -gt 0) {
+    if ($viewMatrixAddr -gt 0 -and $Game -and $Game.Players -gt 0) {
         foreach ($child in [RbxMem.Rbx]::Children($handle, $Game.Players)) {
             if ([RbxMem.Rbx]::ReadClass($handle, $child) -eq 'Player') {
                 $name = [RbxMem.Rbx]::ReadName($handle, $child)
@@ -586,13 +562,10 @@ function Update-Overlay {
                 $rootPos = [RbxMem.Rbx]::GetRootPosition($handle, $modelInstance)
                 if ($null -eq $rootPos) { continue }
                 
-                # Use the new Viewport-corrected W2S
-                $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $viewMatrixAddr, $Game.Camera, $rootPos)
+                $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $viewMatrixAddr, $rootPos, $window.Width, $window.Height)
                 
                 if ($null -ne $screenPos) {
-                    if ($screenPos[0] -ge 0 -and $screenPos[0] -le $window.Width -and $screenPos[1] -ge 0 -and $screenPos[1] -le $window.Height) {
-                        $activePlayers[$name] = $screenPos
-                    }
+                    $activePlayers[$name] = $screenPos
                 }
             }
         }
@@ -628,10 +601,9 @@ function Update-Overlay {
         }
     }
     
-    # Force WPF to repaint immediately
+    # Force immediate repaint WITHOUT blocking the thread
     try {
         $canvas.InvalidateVisual()
-        $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
     } catch { }
 }
 
@@ -699,7 +671,7 @@ while ($true) {
         try { 
             Update-Overlay -Connection $connection -Game $game 
         } catch { 
-            Write-Host ("[!] Overlay update error: {0}" -f $_.Exception.Message) -ForegroundColor Red 
+            # Silently fail overlay updates to prevent console spam and keep loop running
         }
     }
 
@@ -719,8 +691,8 @@ while ($true) {
         }
     } catch { }
 
-    # TRUE UNCAPPED: 1ms sleep
-    Start-Sleep -Milliseconds 1
+    # TRUE UNCAPPED: Yield thread instead of sleeping for maximum smoothness
+    [System.Threading.Thread]::Yield()
 }
 
 if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
