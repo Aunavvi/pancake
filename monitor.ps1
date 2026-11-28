@@ -187,12 +187,13 @@ namespace RbxMem
             return Offsets.TryGetValue(key, out value) ? value : 0;
         }
 
-        public static bool HasOffset(string key) { return Offsets.ContainsKey(key); }
+        public static bool HasOffset(string key) { 
+            return Offsets.ContainsKey(key); 
+        }
 
         public static string ReadName(IntPtr handle, ulong instance)
         {
             if (instance == 0) return null;
-            // Use NameContainer -> Name chain (Name is 0x0 in imtheo dump)
             ulong holderOffset = OffsetOf("Instance.NameContainer");
             if (holderOffset != 0)
             {
@@ -261,11 +262,9 @@ namespace RbxMem
             ulong rootPart = FindChild(handle, modelInstance, "HumanoidRootPart");
             if (rootPart == 0) return null;
 
-            // Read Primitive pointer from BasePart
             ulong primitive = Mem.U64(handle, rootPart + OffsetOf("BasePart.Primitive"));
             if (primitive == 0) return null;
 
-            // Read Position (Vector3, 12 bytes) from Primitive
             byte[] posBytes = Mem.Bytes(handle, primitive + OffsetOf("Primitive.Position"), 12);
             if (posBytes == null) return null;
 
@@ -361,7 +360,11 @@ function Get-MissingOffsets {
     return $missing
 }
 
+$cachedOffsets = $null
+
 function Resolve-Offsets {
+    if ($cachedOffsets) { return $cachedOffsets }
+    
     try {
         Write-Host "[*] Fetching offsets from $OffsetsUrl..." -ForegroundColor Cyan
         $request = @{ Uri = $OffsetsUrl; TimeoutSec = 15; ErrorAction = 'Stop' }
@@ -371,6 +374,7 @@ function Resolve-Offsets {
         $table = Get-OffsetTable -Text $text
         
         Write-Host "[+] Loaded $($table.Count) offsets from web" -ForegroundColor Green
+        $cachedOffsets = $table
         return $table
     } catch {
         Write-Host "[!] Failed to fetch offsets: $($_.Exception.Message)" -ForegroundColor Red
@@ -385,7 +389,10 @@ function Connect-Roblox {
     Set-Offsets -Table $offsets
     
     $missing = @(Get-MissingOffsets)
-    if ($missing.Count -gt 0) { throw ("Missing offsets: {0}" -f ($missing -join ', ')) }
+    if ($missing.Count -gt 0) { 
+        Write-Host "[!] Missing offsets: $($missing -join ', ')" -ForegroundColor Red
+        throw "Missing offsets" 
+    }
     
     $handle = [RbxMem.Mem]::Open($Process.Id)
     if ($handle -eq [IntPtr]::Zero) { throw "OpenProcess failed" }
@@ -517,7 +524,6 @@ function Update-Overlay {
             if ([RbxMem.Rbx]::ReadClass($handle, $child) -eq 'Player') {
                 $name = [RbxMem.Rbx]::ReadName($handle, $child)
                 
-                # SKIP YOURSELF
                 if ($name -eq $Game.LocalName) { continue }
                 
                 $modelInstance = [RbxMem.Mem]::U64($handle, $child + [RbxMem.Rbx]::OffsetOf('Player.ModelInstance'))
@@ -526,7 +532,6 @@ function Update-Overlay {
                 $rootPos = [RbxMem.Rbx]::GetRootPosition($handle, $modelInstance)
                 if ($null -eq $rootPos) { continue }
                 
-                # Offset Y slightly to render "below feet" (-2.5 studs)
                 $rootPos[1] = $rootPos[1] - 2.5
                 
                 $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $viewMatrixAddr, $rootPos, $window.Width, $window.Height)
@@ -575,6 +580,7 @@ $gameAnnounced = $false
 $lastSample = $null
 $lastConsole = [datetime]::MinValue
 $started = Get-Date
+$connectFailed = $false
 
 Write-Log ("[*] Watching {0} - Ctrl+C to stop" -f $ProcessName) 'Cyan'
 
@@ -587,7 +593,7 @@ while ($true) {
     if (-not $process) { $process = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Select-Object -First 1 }
 
     if (-not $process) {
-        if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle); $connection = $null; $game = $null }
+        if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle); $connection = $null; $game = $null; $gameAnnounced = $false; $connectFailed = $false }
         Start-Sleep -Milliseconds ([Math]::Max(250, $IntervalMs))
         continue
     }
@@ -596,8 +602,16 @@ while ($true) {
         if (-not $connection -or $connection.Pid -ne $process.Id) {
             if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
             $connection = $null; $game = $null; $gameAnnounced = $false
-            $connection = Connect-Roblox -Process $process
-            if (-not $NoOverlay) { Initialize-Overlay -Process $process }
+            
+            if (-not $connectFailed) {
+                $connection = Connect-Roblox -Process $process
+                if (-not $NoOverlay) { Initialize-Overlay -Process $process }
+            } else {
+                Start-Sleep -Seconds 2
+                $connection = Connect-Roblox -Process $process
+                if (-not $NoOverlay) { Initialize-Overlay -Process $process }
+                $connectFailed = $false
+            }
         }
 
         if (-not (Test-Game -Connection $connection -Game $game)) {
@@ -616,6 +630,7 @@ while ($true) {
         Write-Host ("[!] {0}" -f $_.Exception.Message) -ForegroundColor Red
         if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
         $connection = $null; $game = $null; $gameAnnounced = $false
+        $connectFailed = $true
     }
 
     if (-not $NoOverlay -and $connection -and $game -and $overlayInitialized) {
