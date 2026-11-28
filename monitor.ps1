@@ -1,6 +1,7 @@
 <#
     monitor.ps1 - Roblox ESP overlay.
-    imtheo offsets. Client-rect + DPI-correct overlay anchoring. Single-layout W2S with NDC culling.
+    imtheo offsets. Client-rect + DPI anchoring. Cached entities + per-frame minimal reads = near-zero lag.
+    Distance-scaled dots.
 #>
 
 [CmdletBinding()]
@@ -61,7 +62,6 @@ public class Win32Helper {
     public struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT { public int X, Y; }
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hWnd);
@@ -163,14 +163,11 @@ namespace RbxMem
         public static ulong FindChild(IntPtr h, ulong inst, string name)
         { foreach (ulong c in Children(h, inst)) if (string.Equals(ReadName(h, c), name, StringComparison.Ordinal)) return c; return 0; }
 
-        public static float[] GetRootPosition(IntPtr h, ulong model)
+        // Fast per-frame read: position straight from a cached primitive pointer.
+        public static float[] ReadPosition(IntPtr h, ulong prim, ulong posOff)
         {
-            if (model == 0) return null;
-            ulong rp = FindChild(h, model, "HumanoidRootPart");
-            if (rp == 0) return null;
-            ulong prim = Mem.U64(h, rp + OffsetOf("BasePart.Primitive"));
             if (prim == 0) return null;
-            byte[] pb = Mem.Bytes(h, prim + OffsetOf("Primitive.Position"), 12);
+            byte[] pb = Mem.Bytes(h, prim + posOff, 12);
             if (pb == null) return null;
             float[] p = new float[3];
             p[0] = BitConverter.ToSingle(pb, 0); p[1] = BitConverter.ToSingle(pb, 4); p[2] = BitConverter.ToSingle(pb, 8);
@@ -178,9 +175,7 @@ namespace RbxMem
             return p;
         }
 
-        // Single-layout (row-major) W2S with strict culling:
-        //  - w <= 0.01      -> behind camera, no dot
-        //  - |ndc| > 1.05   -> off screen, no dot (no edge/center artifacts)
+        // Returns { screenX, screenY, depthW }. depthW used for distance scaling.
         public static float[] WorldToScreen(IntPtr h, ulong vmAddr, float[] wp, float sw, float sh)
         {
             byte[] vb = Mem.Bytes(h, vmAddr, 64);
@@ -190,16 +185,12 @@ namespace RbxMem
 
             float w = vm[12] * wp[0] + vm[13] * wp[1] + vm[14] * wp[2] + vm[15];
             if (w <= 0.01f) return null;
-
             float x = vm[0] * wp[0] + vm[1] * wp[1] + vm[2] * wp[2] + vm[3];
             float y = vm[4] * wp[0] + vm[5] * wp[1] + vm[6] * wp[2] + vm[7];
-
-            float ndx = x / w;
-            float ndy = y / w;
+            float ndx = x / w, ndy = y / w;
             if (ndx < -1.05f || ndx > 1.05f || ndy < -1.05f || ndy > 1.05f) return null;
             if (Math.Abs(x) < 0.005f && Math.Abs(y) < 0.005f) return null;
-
-            return new float[] { (sw / 2f) * (1f + ndx), (sh / 2f) * (1f - ndy) };
+            return new float[] { (sw / 2f) * (1f + ndx), (sh / 2f) * (1f - ndy), w };
         }
     }
 }
@@ -278,27 +269,42 @@ function Test-Game {
     if ($lp -eq 0 -or [RbxMem.Rbx]::ReadClass($h,$lp) -ne 'Player') { return $false }
     $Game.LocalPlayer=$lp; $Game.LocalName=[RbxMem.Rbx]::ReadName($h,$lp); return $true
 }
-function Get-PlayerCount { param($Connection,$Game) $h=$Connection.Handle; $c=0; foreach ($ch in [RbxMem.Rbx]::Children($h,$Game.Players)) { if ([RbxMem.Rbx]::ReadClass($h,$ch) -eq 'Player') { $c++ } }; return $c }
+
+# SLOW tick: rebuild cached {name, primitive} per player. Heavy string/tree reads live here only.
+function Rebuild-PlayerCache {
+    param($Connection,$Game)
+    $h=$Connection.Handle
+    $list=New-Object System.Collections.Generic.List[object]
+    $count=0
+    $miOff=[RbxMem.Rbx]::OffsetOf('Player.ModelInstance')
+    $bpOff=[RbxMem.Rbx]::OffsetOf('BasePart.Primitive')
+    foreach ($ch in [RbxMem.Rbx]::Children($h,$Game.Players)) {
+        if ([RbxMem.Rbx]::ReadClass($h,$ch) -ne 'Player') { continue }
+        $count++
+        $name=[RbxMem.Rbx]::ReadName($h,$ch)
+        if ($name -eq $Game.LocalName) { continue }
+        $mi=[RbxMem.Mem]::U64($h,$ch+$miOff); if ($mi -eq 0) { continue }
+        $rp=[RbxMem.Rbx]::FindChild($h,$mi,'HumanoidRootPart'); if ($rp -eq 0) { continue }
+        $prim=[RbxMem.Mem]::U64($h,$rp+$bpOff); if ($prim -eq 0) { continue }
+        $list.Add([pscustomobject]@{ Name=$name; Prim=$prim })
+    }
+    return @{ Entities=$list; Count=$count }
+}
 
 $overlayInitialized=$false; $window=$null; $canvas=$null; $playerEllipses=@{}
 
-# Anchor overlay to the GAME CLIENT AREA (not outer window) and convert physical px -> WPF DIPs via real DPI.
 function Sync-OverlayGeometry {
     param($hwnd)
     $cr = New-Object Win32Helper+RECT
     if (-not [Win32Helper]::GetClientRect($hwnd, [ref]$cr)) { return }
     $pt = New-Object Win32Helper+POINT
     if (-not [Win32Helper]::ClientToScreen($hwnd, [ref]$pt)) { return }
-    $dpi = [Win32Helper]::GetDpiForWindow($hwnd)
-    if ($dpi -eq 0) { $dpi = 96 }
+    $dpi = [Win32Helper]::GetDpiForWindow($hwnd); if ($dpi -eq 0) { $dpi = 96 }
     $scale = $dpi / 96.0
-    $w = ($cr.Right - $cr.Left) / $scale
-    $h = ($cr.Bottom - $cr.Top) / $scale
+    $w = ($cr.Right - $cr.Left) / $scale; $h = ($cr.Bottom - $cr.Top) / $scale
     if ($w -lt 50 -or $h -lt 50) { return }
-    $window.Left = $pt.X / $scale
-    $window.Top  = $pt.Y / $scale
-    $window.Width  = $w
-    $window.Height = $h
+    $window.Left = $pt.X / $scale; $window.Top = $pt.Y / $scale
+    $window.Width = $w; $window.Height = $h
 }
 
 function Initialize-Overlay {
@@ -325,104 +331,114 @@ function Initialize-Overlay {
         $ex=[Win32Helper]::GetWindowLong($hwnd,[Win32Helper]::GWL_EXSTYLE)
         [Win32Helper]::SetWindowLong($hwnd,[Win32Helper]::GWL_EXSTYLE,$ex -bor [Win32Helper]::WS_EX_TRANSPARENT -bor [Win32Helper]::WS_EX_LAYERED)
         $script:overlayInitialized=$true
-        Write-Host '[+] overlay up (client-rect + DPI anchored, per-frame pump, click-through)' -ForegroundColor Green
+        Write-Host '[+] overlay up (cached entities, distance-scaled dots, per-frame pump)' -ForegroundColor Green
     } catch { Write-Host "[!] overlay init failed: $($_.Exception.Message)" -ForegroundColor Red }
 }
 
+# FAST tick: 1 matrix read + 1 position read per cached entity. Nothing else.
 function Update-Overlay {
-    param($Connection,$Game)
+    param($Connection,$Cache)
     if (-not $overlayInitialized -or -not $window) { return }
     Sync-OverlayGeometry -hwnd $process.MainWindowHandle
-
     $h=$Connection.Handle
     $veOff=[RbxMem.Rbx]::OffsetOf('VisualEngine.Pointer'); $vmOff=[RbxMem.Rbx]::OffsetOf('VisualEngine.ViewMatrix')
     $vmAddr=0
     if ($veOff -gt 0) { $ve=[RbxMem.Mem]::U64($h,[uint64]$Connection.BaseAddress+$veOff); if ($ve -gt 0) { $vmAddr=$ve+$vmOff } }
+    if ($vmAddr -eq 0) { return }
+    $posOff=[RbxMem.Rbx]::OffsetOf('Primitive.Position')
     $sw=[single]$window.Width; $sh=[single]$window.Height
     $active=@{}
-    if ($vmAddr -gt 0 -and $Game -and $Game.Players -gt 0) {
-        foreach ($ch in [RbxMem.Rbx]::Children($h,$Game.Players)) {
-            if ([RbxMem.Rbx]::ReadClass($h,$ch) -ne 'Player') { continue }
-            $name=[RbxMem.Rbx]::ReadName($h,$ch)
-            if ($name -eq $Game.LocalName) { continue }
-            $mi=[RbxMem.Mem]::U64($h,$ch+[RbxMem.Rbx]::OffsetOf('Player.ModelInstance'))
-            if ($mi -eq 0) { continue }
-            $rp=[RbxMem.Rbx]::GetRootPosition($h,$mi)
-            if ($null -eq $rp) { continue }
-            $sp=[RbxMem.Rbx]::WorldToScreen($h,$vmAddr,$rp,$sw,$sh)
-            if ($null -ne $sp) { $active[$name]=$sp }
-        }
+    foreach ($ent in $Cache.Entities) {
+        $rp=[RbxMem.Rbx]::ReadPosition($h,$ent.Prim,$posOff)
+        if ($null -eq $rp) { continue }
+        $sp=[RbxMem.Rbx]::WorldToScreen($h,$vmAddr,$rp,$sw,$sh)
+        if ($null -ne $sp) { $active[$ent.Name]=$sp }
     }
     foreach ($n in @($script:playerEllipses.Keys)) { if (-not $active.ContainsKey($n)) { $null=$canvas.Children.Remove($script:playerEllipses[$n]); $null=$script:playerEllipses.Remove($n) } }
     foreach ($n in $active.Keys) {
-        $p=$active[$n]; $x=$p[0]-5; $y=$p[1]-5
+        $p=$active[$n]
+        # distance-scaled size: far = small, near = big
+        $size=[math]::Max(3.0,[math]::Min(12.0, 240.0 / $p[2]))
+        $x=$p[0]-$size/2; $y=$p[1]-$size/2
         if ($script:playerEllipses.ContainsKey($n)) {
             $e=$script:playerEllipses[$n]
-            [System.Windows.Controls.Canvas]::SetLeft($e,$x); [System.Windows.Controls.Canvas]::SetTop($e,$y)
         } else {
             $e=New-Object System.Windows.Shapes.Ellipse
-            $e.Width=10; $e.Height=10; $e.Fill=[System.Windows.Media.Brushes]::White
-            $e.Stroke=[System.Windows.Media.Brushes]::Black; $e.StrokeThickness=2
-            [System.Windows.Controls.Canvas]::SetLeft($e,$x); [System.Windows.Controls.Canvas]::SetTop($e,$y)
+            $e.Fill=[System.Windows.Media.Brushes]::White
+            $e.Stroke=[System.Windows.Media.Brushes]::Black
             $null=$canvas.Children.Add($e); $script:playerEllipses[$n]=$e
         }
+        $e.Width=$size; $e.Height=$size
+        $e.StrokeThickness=[math]::Max(1.0,$size*0.18)
+        [System.Windows.Controls.Canvas]::SetLeft($e,$x); [System.Windows.Controls.Canvas]::SetTop($e,$y)
     }
     $canvas.InvalidateVisual()
 }
 
-$connection=$null; $game=$null; $gameAnnounced=$false; $lastSample=$null; $lastConsole=[datetime]::MinValue; $started=Get-Date
+$connection=$null; $game=$null; $cache=$null; $gameAnnounced=$false
+$lastSample=$null; $lastConsole=[datetime]::MinValue; $lastSlow=[datetime]::MinValue
+$started=Get-Date; $process=$null
 Write-Log ("[*] watching {0}" -f $ProcessName) 'Cyan'
 
 while ($true) {
     if ($Seconds -gt 0 -and ((Get-Date)-$started).TotalSeconds -ge $Seconds) { break }
     $now=Get-Date
-    $process=Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
-    if (-not $process) { $process=Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Select-Object -First 1 }
-    if (-not $process) {
-        if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle); $connection=$null; $game=$null; $gameAnnounced=$false }
-        Start-Sleep -Milliseconds ([Math]::Max(250,$IntervalMs)); continue
-    }
-    try {
-        if (-not $connection -or $connection.Pid -ne $process.Id) {
-            if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
-            $connection=$null; $game=$null; $gameAnnounced=$false
-            $connection=Connect-Roblox -Process $process
-            if (-not $NoOverlay) { Initialize-Overlay -Process $process }
+
+    # ---- SLOW tick (~4x/sec): process, game, entity cache, stats ----
+    if (($now-$lastSlow).TotalMilliseconds -ge 250) {
+        $lastSlow=$now
+        if (-not $process -or $process.HasExited) {
+            $process=Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
+            if (-not $process) { $process=Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Select-Object -First 1 }
         }
-        if (-not (Test-Game -Connection $connection -Game $game)) { $game=Resolve-Game -Connection $connection; $gameAnnounced=$false }
-        if ($game) {
-            if (-not $gameAnnounced) { Write-Host ("[+] in game as {0} (place {1})" -f $game.LocalName,$game.PlaceId) -ForegroundColor Green; $gameAnnounced=$true }
-            $playerCount=Get-PlayerCount -Connection $connection -Game $game
+        if (-not $process) {
+            if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle); $connection=$null; $game=$null; $cache=$null; $gameAnnounced=$false }
+        } else {
+            try {
+                if (-not $connection -or $connection.Pid -ne $process.Id) {
+                    if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
+                    $connection=$null; $game=$null; $cache=$null; $gameAnnounced=$false
+                    $connection=Connect-Roblox -Process $process
+                    if (-not $NoOverlay) { Initialize-Overlay -Process $process }
+                }
+                if (-not (Test-Game -Connection $connection -Game $game)) { $game=Resolve-Game -Connection $connection; $gameAnnounced=$false; $cache=$null }
+                if ($game) {
+                    if (-not $gameAnnounced) { Write-Host ("[+] in game as {0} (place {1})" -f $game.LocalName,$game.PlaceId) -ForegroundColor Green; $gameAnnounced=$true }
+                    $cache=Rebuild-PlayerCache -Connection $connection -Game $game
+                    $playerCount=$cache.Count
+                }
+            } catch {
+                Write-Host ("[!] {0}" -f $_.Exception.Message) -ForegroundColor Red
+                if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
+                $connection=$null; $game=$null; $cache=$null; $gameAnnounced=$false
+            }
         }
-    } catch {
-        Write-Host ("[!] {0}" -f $_.Exception.Message) -ForegroundColor Red
-        if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
-        $connection=$null; $game=$null; $gameAnnounced=$false
+        try {
+            if (($now-$lastConsole).TotalMilliseconds -ge $IntervalMs) {
+                if ($process) {
+                    $cpu=($process|Measure-Object -Property CPU -Sum).Sum
+                    if ($null -ne $lastSample -and $lastSample.Pid -eq $process.Id) {
+                        $el=($now-$lastSample.Time).TotalSeconds
+                        if ($el -gt 0) {
+                            $pc=($cpu-$lastSample.Cpu)/$el*100/[Environment]::ProcessorCount
+                            $pt= if ($null -ne $playerCount) { [string]$playerCount } else { '-' }
+                            Write-Host ("{0:HH:mm:ss}   CPU {1,6:N1}%   |   players: {2}" -f $now,$pc,$pt)
+                        }
+                    }
+                    $lastSample=[pscustomobject]@{ Cpu=$cpu; Time=$now; Pid=$process.Id }
+                }
+                $lastConsole=$now
+            }
+        } catch { }
     }
 
-    if (-not $NoOverlay -and $connection -and $game -and $overlayInitialized) {
-        try { Update-Overlay -Connection $connection -Game $game } catch { }
+    # ---- FAST tick (every frame): minimal reads + render pump ----
+    if (-not $NoOverlay -and $connection -and $cache -and $overlayInitialized) {
+        try { Update-Overlay -Connection $connection -Cache $cache } catch { }
     }
-
     if ($overlayInitialized -and $window) {
         try { $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render) } catch { }
     }
-
-    try {
-        if (($now-$lastConsole).TotalMilliseconds -ge $IntervalMs) {
-            $cpu=($process|Measure-Object -Property CPU -Sum).Sum
-            if ($null -ne $lastSample -and $lastSample.Pid -eq $process.Id) {
-                $el=($now-$lastSample.Time).TotalSeconds
-                if ($el -gt 0) {
-                    $pc=($cpu-$lastSample.Cpu)/$el*100/[Environment]::ProcessorCount
-                    $pt= if ($null -ne $playerCount) { [string]$playerCount } else { '-' }
-                    Write-Host ("{0:HH:mm:ss}   CPU {1,6:N1}%   |   players: {2}" -f $now,$pc,$pt)
-                }
-            }
-            $lastSample=[pscustomobject]@{ Cpu=$cpu; Time=$now; Pid=$process.Id }
-            $lastConsole=$now
-        }
-    } catch { }
 
     Start-Sleep -Milliseconds 1
 }
