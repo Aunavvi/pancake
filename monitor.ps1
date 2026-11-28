@@ -1,6 +1,6 @@
 <#
     monitor.ps1 - Roblox ESP overlay.
-    imtheo offsets. Window-space W2S. Matrix-based behind-camera culling.
+    imtheo offsets. Client-rect + DPI-correct overlay anchoring. Single-layout W2S with NDC culling.
 #>
 
 [CmdletBinding()]
@@ -59,7 +59,12 @@ using System.Runtime.InteropServices;
 public class Win32Helper {
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT { public int X, Y; }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
     public const int GWL_EXSTYLE = -20;
@@ -173,47 +178,28 @@ namespace RbxMem
             return p;
         }
 
-        public static float[] WorldToScreen(IntPtr h, ulong vmAddr, float[] wp, int sw, int sh)
+        // Single-layout (row-major) W2S with strict culling:
+        //  - w <= 0.01      -> behind camera, no dot
+        //  - |ndc| > 1.05   -> off screen, no dot (no edge/center artifacts)
+        public static float[] WorldToScreen(IntPtr h, ulong vmAddr, float[] wp, float sw, float sh)
         {
             byte[] vb = Mem.Bytes(h, vmAddr, 64);
             if (vb == null) return null;
             float[] vm = new float[16];
             Buffer.BlockCopy(vb, 0, vm, 0, 64);
 
-            // TRANS layout (Primary)
             float w = vm[12] * wp[0] + vm[13] * wp[1] + vm[14] * wp[2] + vm[15];
-            if (w > 0.01f)
-            {
-                // MATRIX-BASED BEHIND-CAMERA CHECK
-                // Uses the Z-row of the matrix to determine if point is behind camera plane
-                float z_view = vm[8] * wp[0] + vm[9] * wp[1] + vm[10] * wp[2] + vm[11];
-                if (z_view > 0) return null; // Strictly behind camera
+            if (w <= 0.01f) return null;
 
-                float x = vm[0] * wp[0] + vm[1] * wp[1] + vm[2] * wp[2] + vm[3];
-                float y = vm[4] * wp[0] + vm[5] * wp[1] + vm[6] * wp[2] + vm[7];
-                if (Math.Abs(x) < 0.005f && Math.Abs(y) < 0.005f) return null;
-                float sx = (sw / 2f) + (x * (sw / 2f) / w);
-                float sy = (sh / 2f) - (y * (sh / 2f) / w);
-                if (sx >= -50 && sx <= sw + 50 && sy >= -50 && sy <= sh + 50)
-                    return new float[] { sx, sy };
-            }
-            
-            // Standard layout (Fallback)
-            float w2 = vm[3] * wp[0] + vm[7] * wp[1] + vm[11] * wp[2] + vm[15];
-            if (w2 > 0.01f)
-            {
-                float z_view = vm[2] * wp[0] + vm[6] * wp[1] + vm[10] * wp[2] + vm[14];
-                if (z_view > 0) return null; // Strictly behind camera
+            float x = vm[0] * wp[0] + vm[1] * wp[1] + vm[2] * wp[2] + vm[3];
+            float y = vm[4] * wp[0] + vm[5] * wp[1] + vm[6] * wp[2] + vm[7];
 
-                float x = vm[0] * wp[0] + vm[4] * wp[1] + vm[8] * wp[2] + vm[12];
-                float y = vm[1] * wp[0] + vm[5] * wp[1] + vm[9] * wp[2] + vm[13];
-                if (Math.Abs(x) < 0.005f && Math.Abs(y) < 0.005f) return null;
-                float sx = (sw / 2f) + (x * (sw / 2f) / w2);
-                float sy = (sh / 2f) - (y * (sh / 2f) / w2);
-                if (sx >= -50 && sx <= sw + 50 && sy >= -50 && sy <= sh + 50)
-                    return new float[] { sx, sy };
-            }
-            return null;
+            float ndx = x / w;
+            float ndy = y / w;
+            if (ndx < -1.05f || ndx > 1.05f || ndy < -1.05f || ndy > 1.05f) return null;
+            if (Math.Abs(x) < 0.005f && Math.Abs(y) < 0.005f) return null;
+
+            return new float[] { (sw / 2f) * (1f + ndx), (sh / 2f) * (1f - ndy) };
         }
     }
 }
@@ -296,6 +282,25 @@ function Get-PlayerCount { param($Connection,$Game) $h=$Connection.Handle; $c=0;
 
 $overlayInitialized=$false; $window=$null; $canvas=$null; $playerEllipses=@{}
 
+# Anchor overlay to the GAME CLIENT AREA (not outer window) and convert physical px -> WPF DIPs via real DPI.
+function Sync-OverlayGeometry {
+    param($hwnd)
+    $cr = New-Object Win32Helper+RECT
+    if (-not [Win32Helper]::GetClientRect($hwnd, [ref]$cr)) { return }
+    $pt = New-Object Win32Helper+POINT
+    if (-not [Win32Helper]::ClientToScreen($hwnd, [ref]$pt)) { return }
+    $dpi = [Win32Helper]::GetDpiForWindow($hwnd)
+    if ($dpi -eq 0) { $dpi = 96 }
+    $scale = $dpi / 96.0
+    $w = ($cr.Right - $cr.Left) / $scale
+    $h = ($cr.Bottom - $cr.Top) / $scale
+    if ($w -lt 50 -or $h -lt 50) { return }
+    $window.Left = $pt.X / $scale
+    $window.Top  = $pt.Y / $scale
+    $window.Width  = $w
+    $window.Height = $h
+}
+
 function Initialize-Overlay {
     param($Process)
     if ($overlayInitialized) { return }
@@ -305,37 +310,35 @@ function Initialize-Overlay {
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="RobloxOverlay" WindowStyle="None" AllowsTransparency="True"
-        Background="Transparent" Topmost="True" ShowInTaskbar="False" IsHitTestVisible="False">
+        Background="Transparent" Topmost="True" ShowInTaskbar="False" IsHitTestVisible="False"
+        ResizeMode="NoResize">
     <Canvas Name="OverlayCanvas" />
 </Window>
 "@
         $r=(New-Object System.Xml.XmlNodeReader ([xml]$xaml))
         $script:window=[Windows.Markup.XamlReader]::Load($r)
         $script:canvas=$window.FindName("OverlayCanvas")
-        $rect=New-Object Win32Helper+RECT
-        [Win32Helper]::GetWindowRect($Process.MainWindowHandle,[ref]$rect)|Out-Null
-        $window.Left=$rect.Left; $window.Top=$rect.Top; $window.Width=$rect.Right-$rect.Left; $window.Height=$rect.Bottom-$rect.Top
+        Sync-OverlayGeometry -hwnd $Process.MainWindowHandle
         $window.Show()
         $helper=New-Object System.Windows.Interop.WindowInteropHelper($window)
         $hwnd=$helper.Handle
         $ex=[Win32Helper]::GetWindowLong($hwnd,[Win32Helper]::GWL_EXSTYLE)
         [Win32Helper]::SetWindowLong($hwnd,[Win32Helper]::GWL_EXSTYLE,$ex -bor [Win32Helper]::WS_EX_TRANSPARENT -bor [Win32Helper]::WS_EX_LAYERED)
         $script:overlayInitialized=$true
-        Write-Host '[+] overlay up (matrix-based culling, per-frame pump, click-through)' -ForegroundColor Green
+        Write-Host '[+] overlay up (client-rect + DPI anchored, per-frame pump, click-through)' -ForegroundColor Green
     } catch { Write-Host "[!] overlay init failed: $($_.Exception.Message)" -ForegroundColor Red }
 }
 
 function Update-Overlay {
     param($Connection,$Game)
     if (-not $overlayInitialized -or -not $window) { return }
-    $rect=New-Object Win32Helper+RECT
-    if ([Win32Helper]::GetWindowRect($process.MainWindowHandle,[ref]$rect)) {
-        $window.Left=$rect.Left; $window.Top=$rect.Top; $window.Width=$rect.Right-$rect.Left; $window.Height=$rect.Bottom-$rect.Top
-    }
+    Sync-OverlayGeometry -hwnd $process.MainWindowHandle
+
     $h=$Connection.Handle
     $veOff=[RbxMem.Rbx]::OffsetOf('VisualEngine.Pointer'); $vmOff=[RbxMem.Rbx]::OffsetOf('VisualEngine.ViewMatrix')
     $vmAddr=0
     if ($veOff -gt 0) { $ve=[RbxMem.Mem]::U64($h,[uint64]$Connection.BaseAddress+$veOff); if ($ve -gt 0) { $vmAddr=$ve+$vmOff } }
+    $sw=[single]$window.Width; $sh=[single]$window.Height
     $active=@{}
     if ($vmAddr -gt 0 -and $Game -and $Game.Players -gt 0) {
         foreach ($ch in [RbxMem.Rbx]::Children($h,$Game.Players)) {
@@ -346,7 +349,7 @@ function Update-Overlay {
             if ($mi -eq 0) { continue }
             $rp=[RbxMem.Rbx]::GetRootPosition($h,$mi)
             if ($null -eq $rp) { continue }
-            $sp=[RbxMem.Rbx]::WorldToScreen($h,$vmAddr,$rp,[int]$window.Width,[int]$window.Height)
+            $sp=[RbxMem.Rbx]::WorldToScreen($h,$vmAddr,$rp,$sw,$sh)
             if ($null -ne $sp) { $active[$name]=$sp }
         }
     }
