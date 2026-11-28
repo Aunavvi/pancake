@@ -3,6 +3,7 @@
     imtheo offsets. Client-rect + DPI anchoring. Cached entities + per-frame minimal reads = near-zero lag.
     Distance-scaled dots.
     Console hidden by default; all output goes to monitor.log. Use -ShowConsole for the old behavior.
+    Exit: hold ] for 800ms (tune with -ExitHoldMs).
 #>
 
 [CmdletBinding()]
@@ -11,6 +12,7 @@ param(
     [int]$IntervalMs = 1000,
     [string]$OffsetsUrl = 'https://offsets.imtheo.lol/offsets.hpp',
     [int]$Seconds = 0,
+    [int]$ExitHoldMs = 800,
     [Switch]$Child,
     [Switch]$NoWatchdog,
     [Switch]$NoOverlay,
@@ -79,11 +81,13 @@ public class Win32Helper {
     [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
     public const int GWL_EXSTYLE = -20;
     public const int WS_EX_TRANSPARENT = 0x00000020;
     public const int WS_EX_LAYERED = 0x00080000;
     public const int SW_HIDE = 0;
     public const int SW_SHOW = 5;
+    public const int VK_OEM_6 = 0xDD; // the ] key on US layouts
 }
 "@
 try { Add-Type -TypeDefinition $win32Signature -ErrorAction Stop } catch { throw }
@@ -105,7 +109,7 @@ function Invoke-Watchdog {
     if (-not $exe) { $exe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" }
     $childArgs = @('-NoProfile','-ExecutionPolicy','Bypass','-File',('"{0}"' -f $PSCommandPath),'-Child',
         '-ProcessName',$ProcessName,'-IntervalMs',$IntervalMs,'-OffsetsUrl',$OffsetsUrl,
-        '-LogPath',('"{0}"' -f $LogPath))
+        '-ExitHoldMs',$ExitHoldMs,'-LogPath',('"{0}"' -f $LogPath))
     if ($Seconds -gt 0) { $childArgs += @('-Seconds',$Seconds) }
     if ($NoOverlay)     { $childArgs += '-NoOverlay' }
     if ($ShowConsole)   { $childArgs += '-ShowConsole' }
@@ -444,12 +448,21 @@ function Update-Overlay {
 
 $connection=$null; $game=$null; $cache=$null; $gameAnnounced=$false
 $lastSample=$null; $lastConsole=[datetime]::MinValue; $lastSlow=[datetime]::MinValue
-$started=Get-Date; $process=$null
-Write-Log ("[*] watching {0}" -f $ProcessName) 'Cyan'
+$started=Get-Date; $process=$null; $exitKeySince=$null
+Write-Log ("[*] watching {0} (hold ] {1}ms to exit)" -f $ProcessName,$ExitHoldMs) 'Cyan'
 
 while ($true) {
     if ($Seconds -gt 0 -and ((Get-Date)-$started).TotalSeconds -ge $Seconds) { break }
     $now=Get-Date
+
+    # ---- exit hotkey: hold ] for ExitHoldMs to quit (works while Roblox has focus) ----
+    if (([Win32Helper]::GetAsyncKeyState([Win32Helper]::VK_OEM_6) -band 0x8000) -ne 0) {
+        if ($null -eq $exitKeySince) { $exitKeySince = $now }
+        elseif (($now - $exitKeySince).TotalMilliseconds -ge $ExitHoldMs) {
+            Write-Log '[*] exit hotkey held - shutting down' 'Cyan'
+            break
+        }
+    } else { $exitKeySince = $null }
 
     # ---- SLOW tick (~4x/sec): process, game, entity cache, stats ----
     if (($now-$lastSlow).TotalMilliseconds -ge 250) {
