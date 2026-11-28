@@ -61,7 +61,6 @@ if (-not [Environment]::Is64BitProcess) {
     exit 1
 }
 
-# Watchdog
 function Invoke-Watchdog {
     $exe = (Get-Process -Id $PID).Path
     if (-not $exe) { $exe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" }
@@ -96,7 +95,6 @@ if (-not $Child -and -not $NoWatchdog) {
     }
 }
 
-# Memory & Win32 Engine
 $win32Signature = @"
 using System;
 using System.Runtime.InteropServices;
@@ -293,13 +291,12 @@ namespace RbxMem
 
         public static float[] WorldToScreen(IntPtr handle, ulong viewMatrixAddr, ulong cameraAddr, float[] worldPos, int screenWidth, int screenHeight)
         {
-            // Read Viewport Size to ensure we have valid internal game dimensions
             byte[] vpBytes = Mem.Bytes(handle, cameraAddr + OffsetOf("Camera.ViewportSize"), 8);
             if (vpBytes == null) return null;
             float vpX = BitConverter.ToSingle(vpBytes, 0);
             float vpY = BitConverter.ToSingle(vpBytes, 4);
             
-            if (vpX <= 10f || vpY <= 10f) return null; // Invalid viewport prevents math errors
+            if (vpX <= 10f || vpY <= 10f) return null;
 
             byte[] vmBytes = Mem.Bytes(handle, viewMatrixAddr, 64);
             if (vmBytes == null) return null;
@@ -307,29 +304,23 @@ namespace RbxMem
             float[] vm = new float[16];
             Buffer.BlockCopy(vmBytes, 0, vm, 0, 64);
 
-            // 1. Standard Row-Major View-Projection Matrix
             float w = vm[3] * worldPos[0] + vm[7] * worldPos[1] + vm[11] * worldPos[2] + vm[15];
             if (w > 0.01f)
             {
                 float x = vm[0] * worldPos[0] + vm[4] * worldPos[1] + vm[8] * worldPos[2] + vm[12];
                 float y = vm[1] * worldPos[0] + vm[5] * worldPos[1] + vm[9] * worldPos[2] + vm[13];
                 
-                // FAIL-SAFE: If x and y are practically 0, the matrix read is likely returning 
-                // an identity/garbage matrix at certain angles. Returning null prevents the 
-                // "snapping to center of screen" bug.
                 if (Math.Abs(x) < 0.001f && Math.Abs(y) < 0.001f) return null;
 
                 float screenX = (vpX / 2f) + (x * (vpX / 2f) / w);
                 float screenY = (vpY / 2f) - (y * (vpY / 2f) / w);
                 
-                // Allow slight overflow for smooth edge entry/exit
                 if (screenX >= -50 && screenX <= vpX + 50 && screenY >= -50 && screenY <= vpY + 50)
                 {
                     return new float[] { screenX, screenY };
                 }
             }
 
-            // 2. Transposed Column-Major Matrix Fallback
             float wT = vm[12] * worldPos[0] + vm[13] * worldPos[1] + vm[14] * worldPos[2] + vm[15];
             if (wT > 0.01f)
             {
@@ -363,7 +354,6 @@ try {
     throw
 }
 
-# Offsets
 function ConvertTo-OffsetValue {
     param([string]$Text)
     $trimmed = $Text.Trim()
@@ -435,7 +425,6 @@ function Resolve-Offsets {
     }
 }
 
-# Client Helpers
 function Connect-Roblox {
     param($Process)
     $offsets = Resolve-Offsets
@@ -516,7 +505,6 @@ function Get-PlayerCount {
     return $count
 }
 
-# Overlay System
 $overlayInitialized = $false
 $window = $null
 $canvas = $null
@@ -548,7 +536,6 @@ function Initialize-Overlay {
         
         $window.Show()
         
-        # FORCE OS-LEVEL CLICK-THROUGH
         $helper = New-Object System.Windows.Interop.WindowInteropHelper($window)
         $hwnd = $helper.Handle
         $exStyle = [Win32Helper]::GetWindowLong($hwnd, [Win32Helper]::GWL_EXSTYLE)
@@ -637,14 +624,12 @@ function Update-Overlay {
         }
     }
     
-    # Force immediate repaint without blocking the thread
     try {
         $canvas.InvalidateVisual()
         $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
     } catch { }
 }
 
-# Main Loop
 $connection = $null
 $game = $null
 $gameAnnounced = $false
@@ -707,9 +692,7 @@ while ($true) {
     if (-not $NoOverlay -and $connection -and $game -and $overlayInitialized) {
         try { 
             Update-Overlay -Connection $connection -Game $game 
-        } catch { 
-            # Silently fail overlay updates to prevent crashing the main loop
-        }
+        } catch { }
     }
 
     try {
@@ -728,7 +711,6 @@ while ($true) {
         }
     } catch { }
 
-    # TRUE UNCAPPED: 1ms sleep yields maximum possible frame tracking
     Start-Sleep -Milliseconds 1
 }
 
