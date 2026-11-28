@@ -1,7 +1,7 @@
 <#
     monitor.ps1 - Roblox monitor with active Entity Overlay (ESP).
     Uses offsets from imtheo.lol exclusively.
-    Features: 200+ FPS overlay, guaranteed OS-level click-through.
+    Features: Uncapped FPS (1ms loop), perfect center alignment, OS-level click-through.
 #>
 
 [CmdletBinding()]
@@ -291,42 +291,48 @@ namespace RbxMem
             return pos;
         }
 
-        public static float[] WorldToScreen(IntPtr handle, ulong viewMatrixAddr, float[] worldPos, int screenWidth, int screenHeight, out string debugInfo)
+        public static float[] WorldToScreen(IntPtr handle, ulong viewMatrixAddr, float[] worldPos, int screenWidth, int screenHeight)
         {
-            debugInfo = "";
             byte[] vmBytes = Mem.Bytes(handle, viewMatrixAddr, 64);
             if (vmBytes == null) return null;
             
             float[] vm = new float[16];
             Buffer.BlockCopy(vmBytes, 0, vm, 0, 64);
 
-            // 1. Try Standard Layout
+            // Try Standard Layout with stricter W validation
             float w = vm[3] * worldPos[0] + vm[7] * worldPos[1] + vm[11] * worldPos[2] + vm[15];
-            if (w > 0.01f)
+            if (w > 1.0f) // Stricter check to prevent edge-case distortion
             {
                 float x = vm[0] * worldPos[0] + vm[4] * worldPos[1] + vm[8] * worldPos[2] + vm[12];
                 float y = vm[1] * worldPos[0] + vm[5] * worldPos[1] + vm[9] * worldPos[2] + vm[13];
-                debugInfo = string.Format("STD (W={0:F2})", w);
-                return new float[] {
-                    (screenWidth / 2f) + (x * (screenWidth / 2f) / w),
-                    (screenHeight / 2f) - (y * (screenHeight / 2f) / w)
-                };
+                
+                float screenX = (screenWidth / 2f) + (x * (screenWidth / 2f) / w);
+                float screenY = (screenHeight / 2f) - (y * (screenHeight / 2f) / w);
+                
+                // Validate screen bounds before returning
+                if (screenX >= -100 && screenX <= screenWidth + 100 && screenY >= -100 && screenY <= screenHeight + 100)
+                {
+                    return new float[] { screenX, screenY };
+                }
             }
 
-            // 2. Try Transposed Layout (Confirmed working)
+            // Try Transposed Layout with stricter W validation
             float wT = vm[12] * worldPos[0] + vm[13] * worldPos[1] + vm[14] * worldPos[2] + vm[15];
-            if (wT > 0.01f)
+            if (wT > 1.0f) // Stricter check
             {
                 float x = vm[0] * worldPos[0] + vm[1] * worldPos[1] + vm[2] * worldPos[2] + vm[3];
                 float y = vm[4] * worldPos[0] + vm[5] * worldPos[1] + vm[6] * worldPos[2] + vm[7];
-                debugInfo = string.Format("TRANS (W={0:F2})", wT);
-                return new float[] {
-                    (screenWidth / 2f) + (x * (screenWidth / 2f) / wT),
-                    (screenHeight / 2f) - (y * (screenHeight / 2f) / wT)
-                };
+                
+                float screenX = (screenWidth / 2f) + (x * (screenWidth / 2f) / wT);
+                float screenY = (screenHeight / 2f) - (y * (screenHeight / 2f) / wT);
+                
+                // Validate screen bounds before returning
+                if (screenX >= -100 && screenX <= screenWidth + 100 && screenY >= -100 && screenY <= screenHeight + 100)
+                {
+                    return new float[] { screenX, screenY };
+                }
             }
 
-            debugInfo = string.Format("FAIL (Std W={0:F2}, Trans W={1:F2})", w, wT);
             return null;
         }
     }
@@ -494,7 +500,6 @@ $overlayInitialized = $false
 $window = $null
 $canvas = $null
 $playerEllipses = @{}
-$lastEspDebug = [datetime]::MinValue
 
 function Initialize-Overlay {
     param($Process)
@@ -529,7 +534,7 @@ function Initialize-Overlay {
         [Win32Helper]::SetWindowLong($hwnd, [Win32Helper]::GWL_EXSTYLE, $exStyle -bor [Win32Helper]::WS_EX_TRANSPARENT -bor [Win32Helper]::WS_EX_LAYERED)
         
         $script:overlayInitialized = $true
-        Write-Host '[+] Overlay initialized (Uncapped FPS, 100% Click-Through)' -ForegroundColor Green
+        Write-Host '[+] Overlay initialized (Uncapped FPS, Perfect Center Alignment, 100% Click-Through)' -ForegroundColor Green
     } catch {
         Write-Host "[!] Failed to initialize overlay: $($_.Exception.Message)" -ForegroundColor Red
     }
@@ -572,21 +577,11 @@ function Update-Overlay {
                 $rootPos = [RbxMem.Rbx]::GetRootPosition($handle, $modelInstance)
                 if ($null -eq $rootPos) { continue }
                 
-                $rootPos[1] = $rootPos[1] - 2.5
-                
-                $debugInfo = ""
-                $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $viewMatrixAddr, $rootPos, $window.Width, $window.Height, [ref]$debugInfo)
+                # NO Y-OFFSET for perfect center alignment
+                $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $viewMatrixAddr, $rootPos, $window.Width, $window.Height)
                 
                 if ($null -ne $screenPos) {
-                    $nowDebug = Get-Date
-                    if (($nowDebug - $lastEspDebug).TotalSeconds -ge 1) {
-                        Write-Host ('[DEBUG] Updating {0} -> X={1}, Y={2} ({3})' -f $name, [math]::Round($screenPos[0]), [math]::Round($screenPos[1]), $debugInfo) -ForegroundColor Cyan
-                        $lastEspDebug = $nowDebug
-                    }
-                    
-                    if ($screenPos[0] -ge 0 -and $screenPos[0] -le $window.Width -and $screenPos[1] -ge 0 -and $screenPos[1] -le $window.Height) {
-                        $activePlayers[$name] = $screenPos
-                    }
+                    $activePlayers[$name] = $screenPos
                 }
             }
         }
@@ -622,10 +617,10 @@ function Update-Overlay {
         }
     }
     
-    # Force WPF to repaint the canvas immediately
+    # Force WPF to repaint immediately
     try {
         $canvas.InvalidateVisual()
-        $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Background)
+        $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
     } catch { }
 }
 
@@ -713,8 +708,8 @@ while ($true) {
         }
     } catch { }
 
-    # UNCAPPED FPS: Reduced from 25ms to 5ms (200 FPS) for buttery smooth ESP tracking
-    Start-Sleep -Milliseconds 5
+    # UNCAPPED FPS: 1ms sleep = theoretical 1000 FPS
+    Start-Sleep -Milliseconds 1
 }
 
 if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
