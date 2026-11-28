@@ -1,20 +1,11 @@
 <#
-    monitor.ps1 - Roblox Official Monitoring Tool.
-    imtheo offsets. Client-rect + DPI anchoring. Cached entities + per-frame minimal reads.
-
-    Visuals:
-    - Dots
-    - Boxes
-    - Names
-    - Health bars
-
-    Improvements:
-    - Faster overlay update loop.
-    - High-resolution timer boost.
-    - DPI awareness for better screen anchoring.
-    - View matrix read once per frame.
-    - Accurate box scaling using Head + lower body part projection.
-    - Dead players disappear and reappear when alive.
+    monitor.ps1 - Roblox Monitoring Tool
+    - Insert key opens/closes the click GUI
+    - Dots / Boxes / Names / Health toggles
+    - Built-in health check: dead players disappear, alive players reappear
+    - Faster root-only ESP updates
+    - Projection/distance-based scaling so far players do not become huge
+    - DPI awareness + high resolution timer for tighter overlay sync
 #>
 
 [CmdletBinding()]
@@ -36,7 +27,7 @@ $ErrorActionPreference = 'Stop'
 # ---- SAFEGUARD: Enforce STA mode for WPF overlay ----
 if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     Write-Host '[!] FATAL: Overlay requires STA (Single-Threaded Apartment) mode.' -ForegroundColor Red
-    Write-Host 'Please launch with: powershell -STA -NoProfile -ExecutionPolicy Bypass -Command "..."' -ForegroundColor Yellow
+    Write-Host 'Please launch with: powershell -STA -NoProfile -ExecutionPolicy Bypass -File monitor.ps1' -ForegroundColor Yellow
     exit 1
 }
 
@@ -64,20 +55,6 @@ $script:showHealth = $true
 $script:healthOffset = [uint64]0
 $script:maxHealthOffset = [uint64]0
 
-# ---- ACCURATE BOX PARTS ----
-$script:lowerPartNames = @(
-    'LeftFoot',
-    'RightFoot',
-    'Left Leg',
-    'Right Leg',
-    'LeftLowerLeg',
-    'RightLowerLeg',
-    'LeftUpperLeg',
-    'RightUpperLeg',
-    'LowerTorso',
-    'Torso'
-)
-
 function Write-Log {
     param([string]$Text, [string]$Colour = 'Gray')
     Write-Host $Text -ForegroundColor $Colour
@@ -92,6 +69,7 @@ function Add-LogLine {
 
 function Hold-Open {
     param([string]$Title, [string]$Details = '', [string]$Colour = 'Red')
+
     if ($script:consoleHidden) {
         Add-LogLine "$Title $Details"
         return
@@ -101,7 +79,9 @@ function Hold-Open {
     Write-Host '==================================================================' -ForegroundColor $Colour
     Write-Host $Title -ForegroundColor $Colour
     Write-Host '==================================================================' -ForegroundColor $Colour
+
     if ($Details) { Write-Host $Details }
+
     Write-Host ''
 
     if (-not [Console]::IsInputRedirected) {
@@ -132,14 +112,15 @@ function Invoke-Cleanup {
 
     try { [void][Win32Helper]::timeEndPeriod(1) } catch { }
 
-    # ZERO-TRACE CLEANUP
+    # Delete log.
     if ($LogPath -and (Test-Path -LiteralPath $LogPath)) {
         try { Remove-Item -LiteralPath $LogPath -Force -ErrorAction SilentlyContinue } catch { }
     }
 
-    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
-        try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch { }
-    }
+    # If you want the script to delete itself too, uncomment this:
+    # if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
+    #     try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch { }
+    # }
 }
 
 trap {
@@ -197,7 +178,7 @@ try {
     throw
 }
 
-# Improve overlay anchoring and reduce drift.
+# Improve overlay anchoring and reduce DPI drift.
 try { [void][Win32Helper]::SetProcessDPIAware() } catch { }
 
 # Improve 1ms sleep accuracy.
@@ -272,7 +253,7 @@ if (-not $Child -and -not $NoWatchdog) {
     }
 }
 
-# worker: keep all console output in a log file when running hidden
+# Worker: keep console output in log file when hidden.
 if (-not $ShowConsole -and -not $script:transcripting) {
     try {
         Start-Transcript -Path $LogPath -Append | Out-Null
@@ -476,7 +457,6 @@ namespace RbxMem
             float ndx = x / w;
             float ndy = y / w;
 
-            // Generous bounds so head/feet can be slightly off screen.
             if (ndx < -2.0f || ndx > 2.0f || ndy < -2.0f || ndy > 2.0f) return null;
 
             return new float[] {
@@ -809,13 +789,13 @@ function Rebuild-PlayerCache {
 
     $list = New-Object System.Collections.Generic.List[object]
     $count = 0
+    $localPrim = [uint64]0
 
     $miOff = [RbxMem.Rbx]::OffsetOf('Player.ModelInstance')
     $bpOff = [RbxMem.Rbx]::OffsetOf('BasePart.Primitive')
 
     $healthOff = $script:healthOffset
     $maxOff = $script:maxHealthOffset
-    $lowerNames = $script:lowerPartNames
 
     foreach ($ch in [RbxMem.Rbx]::Children($h, $Game.Players)) {
         if ([RbxMem.Rbx]::ReadClass($h, $ch) -ne 'Player') { continue }
@@ -825,30 +805,33 @@ function Rebuild-PlayerCache {
         $name = [RbxMem.Rbx]::ReadName($h, $ch)
         if ([string]::IsNullOrEmpty($name)) { $name = "Player" }
 
-        if ($name -eq $Game.LocalName) { continue }
+        # Resolve local player root for distance scaling.
+        $isLocal = ($name -eq $Game.LocalName) -or ($ch -eq $Game.LocalPlayer)
+        if ($isLocal) {
+            if ($localPrim -eq 0) {
+                $lmi = [RbxMem.Mem]::U64($h, $ch + $miOff)
+                if ($lmi -ne 0) {
+                    $lrp = [RbxMem.Rbx]::FindChild($h, $lmi, 'HumanoidRootPart')
+                    if ($lrp -ne 0) {
+                        $localPrim = [RbxMem.Mem]::U64($h, $lrp + $bpOff)
+                    }
+                }
+            }
+
+            continue
+        }
 
         $mi = [RbxMem.Mem]::U64($h, $ch + $miOff)
         if ($mi -eq 0) { continue }
 
         $rp = 0
-        $head = 0
-        $lower = 0
         $hum = 0
 
         foreach ($part in [RbxMem.Rbx]::Children($h, $mi)) {
-            if ($rp -eq 0 -or $head -eq 0 -or $lower -eq 0) {
+            if ($rp -eq 0) {
                 $partName = [RbxMem.Rbx]::ReadName($h, $part)
-
-                if ($rp -eq 0 -and $partName -eq 'HumanoidRootPart') {
+                if ($partName -eq 'HumanoidRootPart') {
                     $rp = $part
-                }
-
-                if ($head -eq 0 -and $partName -eq 'Head') {
-                    $head = $part
-                }
-
-                if ($lower -eq 0 -and $partName -and ($lowerNames -contains $partName)) {
-                    $lower = $part
                 }
             }
 
@@ -859,7 +842,7 @@ function Rebuild-PlayerCache {
                 }
             }
 
-            if ($rp -ne 0 -and $head -ne 0 -and $lower -ne 0 -and ($healthOff -eq 0 -or $hum -ne 0)) {
+            if ($rp -ne 0 -and ($healthOff -eq 0 -or $hum -ne 0)) {
                 break
             }
         }
@@ -868,17 +851,6 @@ function Rebuild-PlayerCache {
 
         $prim = [RbxMem.Mem]::U64($h, $rp + $bpOff)
         if ($prim -eq 0) { continue }
-
-        $headPrim = [uint64]0
-        $lowerPrim = [uint64]0
-
-        if ($head -ne 0) {
-            $headPrim = [RbxMem.Mem]::U64($h, $head + $bpOff)
-        }
-
-        if ($lower -ne 0) {
-            $lowerPrim = [RbxMem.Mem]::U64($h, $lower + $bpOff)
-        }
 
         $hasHealth = $false
         $health = 0.0
@@ -916,9 +888,6 @@ function Rebuild-PlayerCache {
         $list.Add([pscustomobject]@{
             Name = $name
             Prim = $prim
-            HeadPrim = $headPrim
-            LowerPrim = $lowerPrim
-            Humanoid = $hum
             HasHealth = $hasHealth
             Health = $health
             MaxHealth = $maxHealth
@@ -928,6 +897,7 @@ function Rebuild-PlayerCache {
     return @{
         Entities = $list
         Count = $count
+        LocalPrim = $localPrim
     }
 }
 
@@ -935,10 +905,6 @@ $script:overlayInitialized = $false
 $script:window = $null
 $script:canvas = $null
 $script:playerVisuals = @{}
-
-$dotMinSize = 4.0
-$dotMaxSize = 11.0
-$dotScale = 120.0
 
 function Sync-OverlayGeometry {
     param($hwnd)
@@ -1031,7 +997,7 @@ function Initialize-Overlay {
         )
 
         $script:overlayInitialized = $true
-        Write-Host '[+] overlay up (fast update, head/feet scaling, dead-hide)' -ForegroundColor Green
+        Write-Host '[+] overlay up (fast root ESP, projection scaling, dead-hide)' -ForegroundColor Green
     } catch {
         Write-Host "[!] overlay init failed: $($_.Exception.Message)" -ForegroundColor Red
 
@@ -1303,7 +1269,7 @@ function Initialize-ClickGUI {
                       FontSize="13"
                       IsChecked="True"/>
 
-            <TextBlock Text="INSERT opens/closes | accurate head/feet scaling"
+            <TextBlock Text="INSERT opens/closes | dead players hidden"
                        Foreground="#777777"
                        FontSize="10"
                        TextWrapping="Wrap"
@@ -1435,7 +1401,43 @@ function Update-Overlay {
     $sw = [single]$script:window.Width
     $sh = [single]$script:window.Height
 
+    # Vertical projection scale from the view/projection matrix.
+    $projY = 0.0
+    try {
+        $projY = [math]::Sqrt(
+            ($vm[4] * $vm[4]) +
+            ($vm[5] * $vm[5]) +
+            ($vm[6] * $vm[6])
+        )
+    } catch {
+        $projY = 0.0
+    }
+
+    if ([float]::IsNaN($projY) -or $projY -lt 0.05 -or $projY -gt 50.0) {
+        $projY = 0.0
+    }
+
+    # Local player position for distance sanity checking.
+    $localPos = $null
+    $localPrim = [uint64]0
+
+    if ($Cache.LocalPrim) {
+        $localPrim = [uint64]$Cache.LocalPrim
+    }
+
+    if ($localPrim -ne 0) {
+        $localPos = [RbxMem.Rbx]::ReadPosition($h, $localPrim, $posOff)
+    }
+
     $active = @{}
+
+    # Tuning. If boxes feel too tall/short, adjust this.
+    $worldHeight = 5.0
+
+    # HumanoidRootPart is usually around hips/waist.
+    # More of the box should be below the root than above it.
+    $rootTopFraction = 0.42
+    $rootBottomFraction = 0.58
 
     foreach ($ent in $Cache.Entities) {
         $rootPos = [RbxMem.Rbx]::ReadPosition($h, $ent.Prim, $posOff)
@@ -1448,78 +1450,61 @@ function Update-Overlay {
 
         $vis = Get-PlayerVisual -Name $ent.Name
 
-        $headSp = $null
-        $lowerSp = $null
+        # Distance selection.
+        $wDepth = [single]$rootSp[2]
+        if ([float]::IsNaN($wDepth) -or $wDepth -lt 1.0) {
+            $wDepth = 1.0
+        }
 
-        if ($ent.HeadPrim -ne 0) {
-            $headPos = [RbxMem.Rbx]::ReadPosition($h, $ent.HeadPrim, $posOff)
-            if ($null -ne $headPos) {
-                $headSp = [RbxMem.Rbx]::Project($vm, $headPos, $sw, $sh)
+        $distance = $wDepth
+
+        if ($localPos) {
+            $dx = $rootPos[0] - $localPos[0]
+            $dy = $rootPos[1] - $localPos[1]
+            $dz = $rootPos[2] - $localPos[2]
+
+            $localDist = [math]::Sqrt(($dx * $dx) + ($dy * $dy) + ($dz * $dz))
+
+            if (-not [float]::IsNaN($localDist) -and $localDist -gt 0.5) {
+                # If projected depth looks inverted / too small, use local distance.
+                if ($wDepth -lt ($localDist * 0.6)) {
+                    $distance = $localDist
+                } else {
+                    $distance = $wDepth
+                }
             }
         }
 
-        if ($ent.LowerPrim -ne 0) {
-            $lowerPos = [RbxMem.Rbx]::ReadPosition($h, $ent.LowerPrim, $posOff)
-            if ($null -ne $lowerPos) {
-                $lowerSp = [RbxMem.Rbx]::Project($vm, $lowerPos, $sw, $sh)
-            }
-        }
+        if ($distance -lt 1.0) { $distance = 1.0 }
+        if ($distance -gt 5000.0) { $distance = 5000.0 }
 
-        # ---- Accurate vertical box scaling ----
-        $topY = 0.0
-        $bottomY = 0.0
-        $hasVertical = $false
-
-        if ($headSp -and $lowerSp) {
-            $topY = [math]::Min($headSp[1], $lowerSp[1])
-            $bottomY = [math]::Max($headSp[1], $lowerSp[1])
-
-            if (($bottomY - $topY) -ge 4.0) {
-                $hasVertical = $true
-            }
-        }
-
-        if (-not $hasVertical -and $headSp) {
-            $delta = $rootSp[1] - $headSp[1]
-            if ($delta -ge 2.0) {
-                $topY = $headSp[1] - ($delta * 0.35)
-                $bottomY = $rootSp[1] + ($delta * 1.45)
-                $hasVertical = $true
-            }
-        }
-
-        if (-not $hasVertical -and $lowerSp) {
-            $delta = $lowerSp[1] - $rootSp[1]
-            if ($delta -ge 2.0) {
-                $topY = $rootSp[1] - ($delta * 1.20)
-                $bottomY = $lowerSp[1] + ($delta * 0.25)
-                $hasVertical = $true
-            }
-        }
-
-        if (-not $hasVertical) {
-            $depth = [math]::Max(1.0, [single]$rootSp[2])
-            $fallbackDot = [math]::Max($dotMinSize, [math]::Min($dotMaxSize, $dotScale / [math]::Sqrt($depth)))
-            $fallbackH = [math]::Max(18.0, [math]::Min(80.0, $fallbackDot * 4.5))
-
-            $topY = $rootSp[1] - ($fallbackH / 2.0)
-            $bottomY = $rootSp[1] + ($fallbackH / 2.0)
+        # Proper perspective scaling.
+        if ($projY -gt 0.0) {
+            $boxH = ($sh / 2.0) * $projY * $worldHeight / $distance
         } else {
-            $rawH = $bottomY - $topY
-            $pad = $rawH * 0.05
-
-            $topY -= $pad
-            $bottomY += $pad
+            # Fallback if matrix projection scale cannot be read.
+            $boxH = 1800.0 / $distance
         }
 
-        $boxH = $bottomY - $topY
-        if ($boxH -lt 4.0) { $boxH = 4.0 }
+        if ([float]::IsNaN($boxH) -or $boxH -le 0.0) {
+            $boxH = 8.0
+        }
 
-        $boxW = [math]::Max(8.0, $boxH * 0.48)
+        # Clamp so near players do not become absurd and far players remain visible.
+        $boxH = [math]::Max(5.0, [math]::Min(420.0, $boxH))
+
+        $boxW = [math]::Max(5.0, $boxH * 0.48)
+
+        $topY = $rootSp[1] - ($boxH * $rootTopFraction)
+        $bottomY = $rootSp[1] + ($boxH * $rootBottomFraction)
+
+        # Reconstruct box height after placement.
+        $boxH = $bottomY - $topY
+        if ($boxH -lt 5.0) { $boxH = 5.0 }
+
         $boxX = $rootSp[0] - ($boxW / 2.0)
 
-        # Dot scales from box height, so far players get tiny dots.
-        $dotSize = [math]::Max(3.5, [math]::Min(12.0, $boxH * 0.075))
+        $dotSize = [math]::Max(3.0, [math]::Min(12.0, $boxH * 0.075))
 
         # Dot
         if ($script:showDots) {
@@ -1556,7 +1541,7 @@ function Update-Overlay {
             Set-ElementVisible $nm $true
 
             $nm.Text = $ent.Name
-            $nm.FontSize = [math]::Max(9.0, [math]::Min(16.0, $boxH * 0.11))
+            $nm.FontSize = [math]::Max(8.0, [math]::Min(16.0, $boxH * 0.12))
 
             $nameWidth = 0
             try {
@@ -1569,7 +1554,7 @@ function Update-Overlay {
                 $nameWidth = $ent.Name.Length * ($nm.FontSize * 0.62)
             }
 
-            $nameY = $topY - ($nm.FontSize + 4.0)
+            $nameY = $topY - ($nm.FontSize + 3.0)
 
             [System.Windows.Controls.Canvas]::SetLeft($nm, $rootSp[0] - $nameWidth / 2.0)
             [System.Windows.Controls.Canvas]::SetTop($nm, $nameY)
@@ -1726,6 +1711,10 @@ while ($true) {
                 $cache = $null
                 $gameAnnounced = $false
             }
+
+            if ($script:overlayInitialized -and $script:window) {
+                try { $script:window.Hide() } catch { }
+            }
         } else {
             try {
                 if (-not $connection -or $connection.Pid -ne $process.Id) {
@@ -1759,6 +1748,10 @@ while ($true) {
 
                     $cache = Rebuild-PlayerCache -Connection $connection -Game $game
                     $playerCount = $cache.Count
+                }
+
+                if (-not $NoOverlay -and $script:overlayInitialized -and $script:window) {
+                    try { $script:window.Show() } catch { }
                 }
             } catch {
                 Write-Host ("[!] {0}" -f $_.Exception.Message) -ForegroundColor Red
