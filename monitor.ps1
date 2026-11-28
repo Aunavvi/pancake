@@ -1,7 +1,7 @@
 <#
     monitor.ps1 - Roblox monitor with active Entity Overlay (ESP).
     Uses offsets from imtheo.lol exclusively.
-    Features: ViewMatrix (TRANS layout) + Viewport correction, Uncapped FPS, Center-snap fail-safe.
+    Features: ViewMatrix (both layouts) + Viewport correction, Uncapped FPS, click-through.
 #>
 
 [CmdletBinding()]
@@ -289,10 +289,8 @@ namespace RbxMem
             return pos;
         }
 
-        // HYBRID W2S: Uses ViewMatrix (TRANS layout) + Camera Viewport for aspect ratio
         public static float[] WorldToScreen(IntPtr handle, ulong viewMatrixAddr, ulong cameraAddr, float[] worldPos, int screenWidth, int screenHeight)
         {
-            // Read Viewport Size to ensure correct aspect ratio
             byte[] vpBytes = Mem.Bytes(handle, cameraAddr + OffsetOf("Camera.ViewportSize"), 8);
             if (vpBytes == null) return null;
             float vpX = BitConverter.ToSingle(vpBytes, 0);
@@ -306,24 +304,36 @@ namespace RbxMem
             float[] vm = new float[16];
             Buffer.BlockCopy(vmBytes, 0, vm, 0, 64);
 
-            // Use the TRANS layout that worked (W=24.94)
-            float w = vm[12] * worldPos[0] + vm[13] * worldPos[1] + vm[14] * worldPos[2] + vm[15];
-            
-            // STRICT CHECK: Prevents "shoved into middle" bug
-            if (w > 1.0f)
+            // Try Standard Layout
+            float w = vm[3] * worldPos[0] + vm[7] * worldPos[1] + vm[11] * worldPos[2] + vm[15];
+            if (w > 0.01f)
             {
-                float x = vm[0] * worldPos[0] + vm[1] * worldPos[1] + vm[2] * worldPos[2] + vm[3];
-                float y = vm[4] * worldPos[0] + vm[5] * worldPos[1] + vm[6] * worldPos[2] + vm[7];
+                float x = vm[0] * worldPos[0] + vm[4] * worldPos[1] + vm[8] * worldPos[2] + vm[12];
+                float y = vm[1] * worldPos[0] + vm[5] * worldPos[1] + vm[9] * worldPos[2] + vm[13];
                 
-                // Fail-safe: If x and y are practically 0, the matrix read is likely returning 
-                // an identity/garbage matrix at certain angles. Returning null prevents the 
-                // "snapping to center of screen" bug.
-                if (Math.Abs(x) < 0.01f && Math.Abs(y) < 0.01f) return null;
+                if (Math.Abs(x) < 0.001f && Math.Abs(y) < 0.001f) return null;
 
                 float screenX = (vpX / 2f) + (x * (vpX / 2f) / w);
                 float screenY = (vpY / 2f) - (y * (vpY / 2f) / w);
                 
-                // Allow slight overflow for smooth edge entry/exit
+                if (screenX >= -50 && screenX <= vpX + 50 && screenY >= -50 && screenY <= vpY + 50)
+                {
+                    return new float[] { screenX, screenY };
+                }
+            }
+
+            // Try Transposed Layout
+            float wT = vm[12] * worldPos[0] + vm[13] * worldPos[1] + vm[14] * worldPos[2] + vm[15];
+            if (wT > 0.01f)
+            {
+                float x = vm[0] * worldPos[0] + vm[1] * worldPos[1] + vm[2] * worldPos[2] + vm[3];
+                float y = vm[4] * worldPos[0] + vm[5] * worldPos[1] + vm[6] * worldPos[2] + vm[7];
+                
+                if (Math.Abs(x) < 0.001f && Math.Abs(y) < 0.001f) return null;
+
+                float screenX = (vpX / 2f) + (x * (vpX / 2f) / wT);
+                float screenY = (vpY / 2f) - (y * (vpY / 2f) / wT);
+                
                 if (screenX >= -50 && screenX <= vpX + 50 && screenY >= -50 && screenY <= vpY + 50)
                 {
                     return new float[] { screenX, screenY };
@@ -616,7 +626,6 @@ function Update-Overlay {
         }
     }
     
-    # Force immediate repaint WITHOUT blocking the loop
     try {
         $canvas.InvalidateVisual()
     } catch { }
@@ -703,7 +712,6 @@ while ($true) {
         }
     } catch { }
 
-    # TRUE UNCAPPED: 1ms sleep yields maximum possible frame tracking
     Start-Sleep -Milliseconds 1
 }
 
