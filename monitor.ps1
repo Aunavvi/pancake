@@ -173,7 +173,6 @@ namespace RbxMem
             return p;
         }
 
-        // WINDOW-SPACE projection (matches the canvas exactly). TRANS matrix layout.
         public static float[] WorldToScreen(IntPtr h, ulong vmAddr, float[] wp, int sw, int sh)
         {
             byte[] vb = Mem.Bytes(h, vmAddr, 64);
@@ -186,14 +185,12 @@ namespace RbxMem
             {
                 float x = vm[0] * wp[0] + vm[1] * wp[1] + vm[2] * wp[2] + vm[3];
                 float y = vm[4] * wp[0] + vm[5] * wp[1] + vm[6] * wp[2] + vm[7];
-                // center-snap fail-safe
                 if (Math.Abs(x) < 0.005f && Math.Abs(y) < 0.005f) return null;
                 float sx = (sw / 2f) + (x * (sw / 2f) / w);
                 float sy = (sh / 2f) - (y * (sh / 2f) / w);
                 if (sx >= -50 && sx <= sw + 50 && sy >= -50 && sy <= sh + 50)
                     return new float[] { sx, sy };
             }
-            // fallback: standard layout
             float w2 = vm[3] * wp[0] + vm[7] * wp[1] + vm[11] * wp[2] + vm[15];
             if (w2 > 0.01f)
             {
@@ -393,8 +390,6 @@ while ($true) {
         try { Update-Overlay -Connection $connection -Game $game } catch { }
     }
 
-    # PUMP THE DISPATCHER -> this is what actually makes WPF draw the new dot positions.
-    # Without it the canvas is updated in memory but never rendered (dots freeze / overlay "dies").
     if ($overlayInitialized -and $window) {
         try { $window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render) } catch { }
     }
