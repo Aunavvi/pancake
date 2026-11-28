@@ -530,23 +530,24 @@ function Resolve-Offsets {
         $text = if ($response -is [string]) { $response } else { [string]$response.Content }
         $webTable = Get-OffsetTable -Text $text
         
-        $keyMappings = @{
-            'CFrame' = 'BasePart.CFrame'
-            'viewmatrix' = 'VisualEngine.ViewMatrix'
-            'ViewMatrix' = 'VisualEngine.ViewMatrix'
-            'FakeDataModelPointer' = 'FakeDataModel.Pointer'
-            'DataModelPtrToRealDataModel' = 'FakeDataModel.RealDataModel'
-            'Children' = 'Instance.ChildrenStart'
-            'ChildSize' = 'Instance.ChildrenEnd'
-            'ClassDescriptor' = 'Instance.ClassDescriptor'
-            'LocalPlayer' = 'Player.LocalPlayer'
-            'ModelInstance' = 'Player.ModelInstance'
-            'VisualEnginePointer' = 'VisualEngine.Pointer'
-        }
+        # Map web dump keys to our expected keys (using array of pairs to avoid duplicate key issue)
+        $keyMappings = @(
+            @('CFrame', 'BasePart.CFrame'),
+            @('ViewMatrix', 'VisualEngine.ViewMatrix'),
+            @('FakeDataModelPointer', 'FakeDataModel.Pointer'),
+            @('DataModelPtrToRealDataModel', 'FakeDataModel.RealDataModel'),
+            @('Children', 'Instance.ChildrenStart'),
+            @('ChildSize', 'Instance.ChildrenEnd'),
+            @('ClassDescriptor', 'Instance.ClassDescriptor'),
+            @('LocalPlayer', 'Player.LocalPlayer'),
+            @('ModelInstance', 'Player.ModelInstance'),
+            @('VisualEnginePointer', 'VisualEngine.Pointer')
+        )
         
-        foreach ($webKey in $keyMappings.Keys) {
+        foreach ($mapping in $keyMappings) {
+            $webKey = $mapping[0]
+            $ourKey = $mapping[1]
             if ($webTable.ContainsKey($webKey)) {
-                $ourKey = $keyMappings[$webKey]
                 $table[$ourKey] = $webTable[$webKey]
             }
         }
