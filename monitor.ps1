@@ -278,24 +278,45 @@ namespace RbxMem
             return pos;
         }
 
-        public static float[] WorldToScreen(IntPtr handle, ulong viewMatrixAddr, float[] worldPos, int screenWidth, int screenHeight)
+        // DEFINITIVE W2S: Tests both Standard and Transposed layouts automatically
+        public static float[] WorldToScreen(IntPtr handle, ulong viewMatrixAddr, float[] worldPos, int screenWidth, int screenHeight, out string debugInfo)
         {
+            debugInfo = "";
             byte[] vmBytes = Mem.Bytes(handle, viewMatrixAddr, 64);
             if (vmBytes == null) return null;
             
             float[] vm = new float[16];
             Buffer.BlockCopy(vmBytes, 0, vm, 0, 64);
 
+            // 1. Try Standard Layout
             float w = vm[3] * worldPos[0] + vm[7] * worldPos[1] + vm[11] * worldPos[2] + vm[15];
-            if (w < 0.01f) return null;
+            if (w > 0.01f)
+            {
+                float x = vm[0] * worldPos[0] + vm[4] * worldPos[1] + vm[8] * worldPos[2] + vm[12];
+                float y = vm[1] * worldPos[0] + vm[5] * worldPos[1] + vm[9] * worldPos[2] + vm[13];
+                debugInfo = string.Format("STANDARD (W={0:F2})", w);
+                return new float[] {
+                    (screenWidth / 2f) + (x * (screenWidth / 2f) / w),
+                    (screenHeight / 2f) - (y * (screenHeight / 2f) / w)
+                };
+            }
 
-            float x = vm[0] * worldPos[0] + vm[4] * worldPos[1] + vm[8] * worldPos[2] + vm[12];
-            float y = vm[1] * worldPos[0] + vm[5] * worldPos[1] + vm[9] * worldPos[2] + vm[13];
+            // 2. Try Transposed Layout (Common in some Roblox updates/engines)
+            float wT = vm[12] * worldPos[0] + vm[13] * worldPos[1] + vm[14] * worldPos[2] + vm[15];
+            if (wT > 0.01f)
+            {
+                float x = vm[0] * worldPos[0] + vm[1] * worldPos[1] + vm[2] * worldPos[2] + vm[3];
+                float y = vm[4] * worldPos[0] + vm[5] * worldPos[1] + vm[6] * worldPos[2] + vm[7];
+                debugInfo = string.Format("TRANSPOSED (W={0:F2})", wT);
+                return new float[] {
+                    (screenWidth / 2f) + (x * (screenWidth / 2f) / wT),
+                    (screenHeight / 2f) - (y * (screenHeight / 2f) / wT)
+                };
+            }
 
-            return new float[] {
-                (screenWidth / 2f) + (x * (screenWidth / 2f) / w),
-                (screenHeight / 2f) - (y * (screenHeight / 2f) / w)
-            };
+            // 3. Both failed (Offset is likely wrong or reading garbage)
+            debugInfo = string.Format("FAILED (Std W={0:F2}, Trans W={1:F2})", w, wT);
+            return null;
         }
     }
 }
@@ -463,9 +484,6 @@ $window = $null
 $canvas = $null
 $playerEllipses = @{}
 $espDebugPrinted = $false
-$espDebugPrinted2 = $false
-$espDebugPrinted3 = $false
-$espDebugPrinted4 = $false
 
 function Initialize-Overlay {
     param($Process)
@@ -545,43 +563,28 @@ function Update-Overlay {
                 if ($modelInstance -eq 0) { continue }
                 
                 $rootPos = [RbxMem.Rbx]::GetRootPosition($handle, $modelInstance)
-                if ($null -eq $rootPos) { 
-                    if (-not $script:espDebugPrinted) { 
-                        Write-Host ('[DEBUG] Failed to get root position for {0}' -f $name) -ForegroundColor Yellow
-                        $script:espDebugPrinted = $true 
-                    }
-                    continue 
-                }
+                if ($null -eq $rootPos) { continue }
                 
                 $rootPos[1] = $rootPos[1] - 2.5
                 
-                $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $viewMatrixAddr, $rootPos, $window.Width, $window.Height)
+                $debugInfo = ""
+                $screenPos = [RbxMem.Rbx]::WorldToScreen($handle, $viewMatrixAddr, $rootPos, $window.Width, $window.Height, [ref]$debugInfo)
                 
                 if ($null -ne $screenPos) {
                     if (-not $script:espDebugPrinted) { 
-                        Write-Host ('[DEBUG] W2S Success for {0}: Screen X={1}, Y={2} (Bounds: {3}x{4})' -f $name, [math]::Round($screenPos[0]), [math]::Round($screenPos[1]), $window.Width, $window.Height) -ForegroundColor Green
+                        Write-Host ('[DEBUG] W2S {0} for {1} | Screen X={2}, Y={3}' -f $debugInfo, $name, [math]::Round($screenPos[0]), [math]::Round($screenPos[1])) -ForegroundColor Green
                         $script:espDebugPrinted = $true 
                     }
                     if ($screenPos[0] -ge 0 -and $screenPos[0] -le $window.Width -and $screenPos[1] -ge 0 -and $screenPos[1] -le $window.Height) {
                         $activePlayers[$name] = $screenPos
-                    } else {
-                        if (-not $script:espDebugPrinted2) {
-                            Write-Host ('[DEBUG] W2S returned out-of-bounds for {0}: X={1}, Y={2}' -f $name, [math]::Round($screenPos[0]), [math]::Round($screenPos[1])) -ForegroundColor Yellow
-                            $script:espDebugPrinted2 = $true
-                        }
                     }
                 } else {
-                    if (-not $script:espDebugPrinted3) { 
-                        Write-Host ('[DEBUG] W2S returned NULL for {0} (behind camera or invalid matrix)' -f $name) -ForegroundColor Red
-                        $script:espDebugPrinted3 = $true 
+                    if (-not $script:espDebugPrinted) { 
+                        Write-Host ('[DEBUG] W2S {0} for {1}' -f $debugInfo, $name) -ForegroundColor Red
+                        $script:espDebugPrinted = $true 
                     }
                 }
             }
-        }
-    } else {
-        if (-not $script:espDebugPrinted4) { 
-            Write-Host '[DEBUG] ViewMatrixAddr is 0 or Game/Players is invalid' -ForegroundColor Red
-            $script:espDebugPrinted4 = $true 
         }
     }
     
@@ -644,7 +647,7 @@ while ($true) {
     try {
         if (-not $connection -or $connection.Pid -ne $process.Id) {
             if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
-            $connection = $null; $game = $null; $gameAnnounced = $false; $script:espDebugPrinted = $false; $script:espDebugPrinted2 = $false; $script:espDebugPrinted3 = $false; $script:espDebugPrinted4 = $false
+            $connection = $null; $game = $null; $gameAnnounced = $false; $script:espDebugPrinted = $false
             
             if (-not $connectFailed) {
                 $connection = Connect-Roblox -Process $process
@@ -672,7 +675,7 @@ while ($true) {
     } catch {
         Write-Host ("[!] {0}" -f $_.Exception.Message) -ForegroundColor Red
         if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
-        $connection = $null; $game = $null; $gameAnnounced = $false; $script:espDebugPrinted = $false; $script:espDebugPrinted2 = $false; $script:espDebugPrinted3 = $false; $script:espDebugPrinted4 = $false
+        $connection = $null; $game = $null; $gameAnnounced = $false; $script:espDebugPrinted = $false
         $connectFailed = $true
     }
 
