@@ -1,14 +1,15 @@
 <#
-    monitor.ps1 - Zero-Trace Roblox Monitoring Tool
-
-    FEATURES:
-    - Zero-trace: Self-deletes the script file on exit, creates no log files.
-    - Single-pass custom renderer for maximum ESP smoothness.
-    - Camera-drift fix: positions read first, freshest view matrix read last.
-    - WDA_EXCLUDEFROMCAPTURE: hidden from OBS, screenshots, and screen capture.
-    - Hidden from Alt+Tab.
-    - Insert key menu with toggles for Dots, Boxes, Names, Health, Distance.
-    - Built-in health check: dead players disappear, alive players reappear.
+    monitor.ps1 - Roblox Monitoring Tool
+    - Insert key opens/closes the click GUI
+    - Dots / Boxes / Names / Health toggles
+    - Built-in health check: dead players disappear, alive players reappear
+    - Faster root-only ESP updates
+    - Projection/distance-based scaling so far players do not become huge
+    - DPI awareness + high resolution timer for tighter overlay sync
+    - WDA_EXCLUDEFROMCAPTURE via SetWindowDisplayAffinity
+    - Overlay/menu hidden from Alt+Tab via WS_EX_TOOLWINDOW / no WS_EX_APPWINDOW
+    - Camera-drift fix: positions read first, freshest view matrix read last
+    - ZERO-TRACE: No logs created, self-deletes .ps1 on exit.
 #>
 
 [CmdletBinding()]
@@ -21,7 +22,8 @@ param(
     [Switch]$Child,
     [Switch]$NoWatchdog,
     [Switch]$NoOverlay,
-    [Switch]$ShowConsole
+    [Switch]$ShowConsole,
+    [string]$LogPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,21 +35,25 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
     exit 1
 }
 
+if (-not $LogPath) {
+    $logBase = if ($PSScriptRoot) { $PSScriptRoot } else { $env:TEMP }
+    $LogPath = Join-Path $logBase 'monitor.log'
+}
+
 $script:consoleHwnd = [IntPtr]::Zero
 $script:consoleWasVisible = $false
 $script:consoleHidden = $false
+$script:transcripting = $false
 
-# ---- IN-MEMORY VISUAL STATE ----
+# ---- MENU / VISUAL STATE ----
 $script:guiVisible = $false
 $script:insertWasPressed = $false
 $script:menuWindow = $null
 
-$script:showDots = $false
+$script:showDots = $true
 $script:showBoxes = $true
 $script:showNames = $true
 $script:showHealth = $true
-$script:showDistance = $true
-$script:showHealthText = $false
 
 # ---- HEALTH OFFSETS ----
 $script:healthOffset = [uint64]0
@@ -60,13 +66,14 @@ function Write-Log {
 
 function Add-LogLine {
     param([string]$Text)
-    # Intentionally empty. No log files are created.
+    # DISABLED FOR ZERO-TRACE
 }
 
 function Hold-Open {
     param([string]$Title, [string]$Details = '', [string]$Colour = 'Red')
 
     if ($script:consoleHidden) {
+        Add-LogLine "$Title $Details"
         return
     }
 
@@ -91,6 +98,10 @@ function Restore-Console {
 }
 
 function Invoke-Cleanup {
+    if ($script:transcripting) {
+        try { Stop-Transcript | Out-Null } catch { }
+    }
+
     Restore-Console
 
     if ($script:menuWindow) {
@@ -103,17 +114,21 @@ function Invoke-Cleanup {
 
     try { [void][Win32Helper]::timeEndPeriod(1) } catch { }
 
-    # ZERO-TRACE: Self-delete the script file
+    # Delete log if it somehow exists.
+    if ($LogPath -and (Test-Path -LiteralPath $LogPath)) {
+        try { Remove-Item -LiteralPath $LogPath -Force -ErrorAction SilentlyContinue } catch { }
+    }
+
+    # ZERO-TRACE SELF-DELETE:
+    # PowerShell locks its own .ps1 file while running. We use a detached cmd.exe 
+    # process to wait 2 seconds (for PS to fully exit) and then forcefully delete the file.
     if (-not [string]::IsNullOrEmpty($PSCommandPath) -and (Test-Path -LiteralPath $PSCommandPath)) {
         try {
-            Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction Stop
+            $escapedPath = $PSCommandPath.Replace('"', '\"')
+            $delCmd = "timeout /t 2 /nobreak >nul & del /f /q `"$escapedPath`""
+            Start-Process "cmd.exe" -ArgumentList "/c $delCmd" -WindowStyle Hidden -ErrorAction SilentlyContinue
         } catch {
-            # If the file is locked, spawn a delayed hidden process to delete it
-            try {
-                $escaped = $PSCommandPath.Replace("'", "''")
-                $cmd = "Start-Sleep -Milliseconds 800; Remove-Item -LiteralPath '$escaped' -Force -ErrorAction SilentlyContinue"
-                Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -WindowStyle Hidden -Command `"$cmd`"" -WindowStyle Hidden
-            } catch { }
+            try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch {}
         }
     }
 }
@@ -152,6 +167,7 @@ public class Win32Helper {
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+
     [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
 
     [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint uPeriod);
@@ -181,8 +197,10 @@ public class Win32Helper {
 }
 "@
 
-if (-not ([System.Management.Automation.PSTypeName]'Win32Helper').Type) {
-    try { Add-Type -TypeDefinition $win32Signature -ErrorAction Stop } catch { throw }
+try {
+    Add-Type -TypeDefinition $win32Signature -ErrorAction Stop
+} catch {
+    throw
 }
 
 # Improve overlay anchoring and reduce DPI drift.
@@ -222,13 +240,21 @@ function Set-WindowExcludedFromCapture {
 
     # Primary: SetWindowDisplayAffinity WDA_EXCLUDEFROMCAPTURE
     try {
-        [void][Win32Helper]::SetWindowDisplayAffinity($Hwnd, [Win32Helper]::WDA_EXCLUDEFROMCAPTURE)
+        [void][Win32Helper]::SetWindowDisplayAffinity(
+            $Hwnd,
+            [Win32Helper]::WDA_EXCLUDEFROMCAPTURE
+        )
     } catch { }
 
-    # Secondary: DWM capture exclusion
+    # Secondary: DWM capture exclusion (Windows 10 2004+)
     try {
         [int]$value = 1
-        [void][Win32Helper]::DwmSetWindowAttribute($Hwnd, [Win32Helper]::DWMWA_EXCLUDED_FROM_CAPTURE, [ref]$value, 4)
+        [void][Win32Helper]::DwmSetWindowAttribute(
+            $Hwnd,
+            [Win32Helper]::DWMWA_EXCLUDED_FROM_CAPTURE,
+            [ref]$value,
+            4
+        )
     } catch { }
 }
 
@@ -239,8 +265,13 @@ function Set-WindowNoAltTab {
 
     try {
         $ex = [Win32Helper]::GetWindowLong($Hwnd, [Win32Helper]::GWL_EXSTYLE)
+
+        # Tool windows are normally excluded from Alt+Tab.
         $ex = $ex -bor [Win32Helper]::WS_EX_TOOLWINDOW
+
+        # Remove app window style just in case WPF/OS tries to include it.
         $ex = $ex -band (-bnot [Win32Helper]::WS_EX_APPWINDOW)
+
         [void][Win32Helper]::SetWindowLong($Hwnd, [Win32Helper]::GWL_EXSTYLE, $ex)
     } catch { }
 }
@@ -260,7 +291,8 @@ function Invoke-Watchdog {
         '-ProcessName', $ProcessName,
         '-IntervalMs', $IntervalMs,
         '-OffsetsUrl', $OffsetsUrl,
-        '-ExitHoldMs', $ExitHoldMs
+        '-ExitHoldMs', $ExitHoldMs,
+        '-LogPath', ('"{0}"' -f $LogPath)
     )
 
     if ($Seconds -gt 0) { $childArgs += @('-Seconds', $Seconds) }
@@ -271,13 +303,21 @@ function Invoke-Watchdog {
         Write-Host '[*] starting watched child.' -ForegroundColor Cyan
         $child = Start-Process -FilePath $exe -ArgumentList $childArgs -NoNewWindow -PassThru
     } else {
+        Add-LogLine '[watchdog] starting watched child (hidden).'
         $child = Start-Process -FilePath $exe -ArgumentList $childArgs -WindowStyle Hidden -PassThru
     }
 
     try { $child.WaitForExit() } catch { }
 
+    $code = $null
+    try {
+        if ($child.HasExited) { $code = $child.ExitCode }
+    } catch { }
+
+    Add-LogLine "[watchdog] child ended: $code"
+
     if ($ShowConsole) {
-        Hold-Open "[!] ended"
+        Hold-Open "[!] ended: $code"
     }
 }
 
@@ -288,6 +328,15 @@ if (-not $Child -and -not $NoWatchdog) {
         exit
     }
 }
+
+# Worker: keep console output in log file when hidden.
+# DISABLED FOR ZERO-TRACE
+# if (-not $ShowConsole -and -not $script:transcripting) {
+#     try {
+#         Start-Transcript -Path $LogPath -Append | Out-Null
+#         $script:transcripting = $true
+#     } catch { }
+# }
 
 $engineSource = @'
 using System;
@@ -324,34 +373,45 @@ namespace RbxMem
 
         public static byte[] Bytes(IntPtr h, ulong a, int len) {
             if (len <= 0 || len > 0x100000) return null;
+
             byte[] b = new byte[len];
             IntPtr r;
+
             if (!ReadProcessMemory(h, (IntPtr)(long)a, b, (IntPtr)len, out r)) return null;
+
             return b;
         }
 
         public static float Float(IntPtr h, ulong a) {
             byte[] b = new byte[4];
             IntPtr r;
+
             if (!ReadProcessMemory(h, (IntPtr)(long)a, b, (IntPtr)4, out r)) return 0f;
+
             return BitConverter.ToSingle(b, 0);
         }
 
         public static string ReadStdString(IntPtr h, ulong a, ulong lenOff) {
             if (a == 0) return null;
+
             byte[] lb = new byte[4];
             IntPtr r;
+
             if (!ReadProcessMemory(h, (IntPtr)(long)(a + lenOff), lb, (IntPtr)4, out r)) return null;
+
             int len = BitConverter.ToInt32(lb, 0);
             if (len < 0 || len > 4096) return null;
+
             ulong buf = a;
             if (len >= 16) {
                 byte[] pb = new byte[8];
                 if (!ReadProcessMemory(h, (IntPtr)(long)a, pb, (IntPtr)8, out r)) return null;
                 buf = BitConverter.ToUInt64(pb, 0);
             }
+
             byte[] sb = new byte[len];
             if (!ReadProcessMemory(h, (IntPtr)(long)buf, sb, (IntPtr)len, out r)) return null;
+
             return Encoding.UTF8.GetString(sb);
         }
     }
@@ -372,6 +432,7 @@ namespace RbxMem
 
         public static string ReadName(IntPtr h, ulong inst) {
             if (inst == 0) return null;
+
             ulong hc = OffsetOf("Instance.NameContainer");
             if (hc != 0) {
                 ulong holder = Mem.U64(h, inst + hc);
@@ -380,32 +441,42 @@ namespace RbxMem
                     if (!string.IsNullOrEmpty(s)) return s;
                 }
             }
+
             return null;
         }
 
         public static string ReadClass(IntPtr h, ulong inst) {
             if (inst == 0) return null;
+
             ulong d = Mem.U64(h, inst + OffsetOf("Instance.ClassDescriptor"));
             if (d == 0) return null;
+
             ulong cp = Mem.U64(h, d + OffsetOf("Instance.ClassName"));
             if (cp == 0) return null;
+
             return Mem.ReadStdString(h, cp, StringLengthOffset);
         }
 
         public static List<ulong> Children(IntPtr h, ulong inst) {
             var list = new List<ulong>();
             if (inst == 0) return list;
+
             ulong cont = Mem.U64(h, inst + OffsetOf("Instance.ChildrenStart"));
             if (cont == 0) return list;
+
             ulong begin = Mem.U64(h, cont);
             ulong end = Mem.U64(h, cont + OffsetOf("Instance.ChildrenEnd"));
+
             if (begin == 0 || end == 0 || end <= begin) return list;
+
             ulong count = (end - begin) / 0x10;
             if (count > 10000) return list;
+
             for (ulong i = 0; i < count; i++) {
                 ulong c = Mem.U64(h, begin + i * 0x10);
                 if (c != 0) list.Add(c);
             }
+
             return list;
         }
 
@@ -413,6 +484,7 @@ namespace RbxMem
             foreach (ulong c in Children(h, inst)) {
                 if (string.Equals(ReadClass(h, c), cls, StringComparison.Ordinal)) return c;
             }
+
             return 0;
         }
 
@@ -420,39 +492,62 @@ namespace RbxMem
             foreach (ulong c in Children(h, inst)) {
                 if (string.Equals(ReadName(h, c), name, StringComparison.Ordinal)) return c;
             }
+
             return 0;
         }
 
         public static float[] ReadPosition(IntPtr h, ulong prim, ulong posOff) {
             if (prim == 0) return null;
+
             byte[] pb = Mem.Bytes(h, prim + posOff, 12);
             if (pb == null) return null;
+
             float[] p = new float[3];
             p[0] = BitConverter.ToSingle(pb, 0);
             p[1] = BitConverter.ToSingle(pb, 4);
             p[2] = BitConverter.ToSingle(pb, 8);
+
             if (p[0] == 0f && p[1] == 0f && p[2] == 0f) return null;
+
             return p;
         }
 
         public static float[] ReadMatrix(IntPtr h, ulong vmAddr) {
             byte[] vb = Mem.Bytes(h, vmAddr, 64);
             if (vb == null) return null;
+
             float[] vm = new float[16];
             Buffer.BlockCopy(vb, 0, vm, 0, 64);
+
             return vm;
         }
 
         public static float[] Project(float[] vm, float[] wp, float sw, float sh) {
             if (vm == null || wp == null) return null;
+
             float w = vm[12] * wp[0] + vm[13] * wp[1] + vm[14] * wp[2] + vm[15];
             if (w <= 0.01f) return null;
+
             float x = vm[0] * wp[0] + vm[1] * wp[1] + vm[2] * wp[2] + vm[3];
             float y = vm[4] * wp[0] + vm[5] * wp[1] + vm[6] * wp[2] + vm[7];
+
             float ndx = x / w;
             float ndy = y / w;
+
             if (ndx < -2.0f || ndx > 2.0f || ndy < -2.0f || ndy > 2.0f) return null;
-            return new float[] { (sw / 2f) * (1f + ndx), (sh / 2f) * (1f - ndy), w };
+
+            return new float[] {
+                (sw / 2f) * (1f + ndx),
+                (sh / 2f) * (1f - ndy),
+                w
+            };
+        }
+
+        public static float[] WorldToScreen(IntPtr h, ulong vmAddr, float[] wp, float sw, float sh) {
+            float[] vm = ReadMatrix(h, vmAddr);
+            if (vm == null) return null;
+
+            return Project(vm, wp, sw, sh);
         }
     }
 }
@@ -462,6 +557,7 @@ try {
     if (-not ([System.Management.Automation.PSTypeName]'RbxMem.Mem').Type) {
         Add-Type -TypeDefinition $engineSource -Language CSharp -ErrorAction Stop
     }
+    Write-Host '[+] engine loaded' -ForegroundColor Green
 } catch {
     Write-Host "[!] engine load failed: $($_.Exception.Message)" -ForegroundColor Red
     throw
@@ -469,69 +565,193 @@ try {
 
 function ConvertTo-OffsetValue {
     param([string]$Text)
+
     $t = $Text.Trim()
-    if ($t -match '^0[xX]([0-9A-Fa-f]+)$') { return [Convert]::ToUInt64($Matches[1], 16) }
+    if ($t -match '^0[xX]([0-9A-Fa-f]+)$') {
+        return [Convert]::ToUInt64($Matches[1], 16)
+    }
+
     return [Convert]::ToUInt64($t, 10)
 }
 
 function Get-OffsetTable {
     param([string]$Text)
+
     $table = @{}
     $stack = New-Object System.Collections.Generic.List[string]
+
     foreach ($line in ($Text -split "\r?\n")) {
-        if ($line -match '^\s*namespace\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{?\s*$') { $stack.Add($Matches[1]); continue }
-        if ($line -match '^\s*\}') { if ($stack.Count -gt 0) { $stack.RemoveAt($stack.Count - 1) }; continue }
+        if ($line -match '^\s*namespace\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{?\s*$') {
+            $stack.Add($Matches[1])
+            continue
+        }
+
+        if ($line -match '^\s*\}') {
+            if ($stack.Count -gt 0) { $stack.RemoveAt($stack.Count - 1) }
+            continue
+        }
+
         if ($line -match '(?:inline\s+)?(?:static\s+)?(?:constexpr\s+)?(?:std::)?u?int(?:ptr|64)_t\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(0[xX][0-9A-Fa-f]+|\d+)\s*;') {
             $parts = @($stack) + $Matches[1]
-            if ($parts.Count -gt 1 -and $parts[0] -eq 'Offsets') { $parts = $parts[1..($parts.Count - 1)] }
+            if ($parts.Count -gt 1 -and $parts[0] -eq 'Offsets') {
+                $parts = $parts[1..($parts.Count - 1)]
+            }
+
             $table[($parts -join '.')] = ConvertTo-OffsetValue -Text $Matches[2]
         }
     }
+
     return $table
 }
 
 function Set-Offsets {
     param([System.Collections.IDictionary]$Table)
+
     $o = [RbxMem.Rbx]::Offsets
     $o.Clear()
-    foreach ($k in $Table.Keys) { $o[$k] = [uint64]$Table[$k] }
+
+    foreach ($k in $Table.Keys) {
+        $o[$k] = [uint64]$Table[$k]
+    }
 }
 
 function Get-MissingOffsets {
-    $req = @('FakeDataModel.Pointer','FakeDataModel.RealDataModel','Instance.ChildrenStart','Instance.ChildrenEnd','Instance.ClassDescriptor','Instance.ClassName','Instance.NameContainer','Misc.StringLength','Player.LocalPlayer')
-    if (-not $NoOverlay) { $req += @('Player.ModelInstance','BasePart.Primitive','Primitive.Position','VisualEngine.Pointer','VisualEngine.ViewMatrix') }
+    $req = @(
+        'FakeDataModel.Pointer',
+        'FakeDataModel.RealDataModel',
+        'Instance.ChildrenStart',
+        'Instance.ChildrenEnd',
+        'Instance.ClassDescriptor',
+        'Instance.ClassName',
+        'Instance.NameContainer',
+        'Misc.StringLength',
+        'Player.LocalPlayer'
+    )
+
+    if (-not $NoOverlay) {
+        $req += @(
+            'Player.ModelInstance',
+            'BasePart.Primitive',
+            'Primitive.Position',
+            'VisualEngine.Pointer',
+            'VisualEngine.ViewMatrix'
+        )
+    }
+
     $m = New-Object System.Collections.Generic.List[string]
-    foreach ($k in $req) { if (-not [RbxMem.Rbx]::HasOffset($k)) { $m.Add($k) } }
+
+    foreach ($k in $req) {
+        if (-not [RbxMem.Rbx]::HasOffset($k)) {
+            $m.Add($k)
+        }
+    }
+
     return $m
 }
 
 function Get-ExactOffset {
     param([string[]]$Names)
-    foreach ($n in $Names) { if ([RbxMem.Rbx]::HasOffset($n)) { return [RbxMem.Rbx]::OffsetOf($n) } }
+
+    foreach ($n in $Names) {
+        if ([RbxMem.Rbx]::HasOffset($n)) {
+            return [RbxMem.Rbx]::OffsetOf($n)
+        }
+    }
+
     return [uint64]0
 }
 
 function Get-OffsetByKeyRegex {
-    param([string[]]$MatchPatterns, [string[]]$ExcludePatterns = @())
+    param(
+        [string[]]$MatchPatterns,
+        [string[]]$ExcludePatterns = @()
+    )
+
     foreach ($k in [RbxMem.Rbx]::Offsets.Keys) {
         $matched = $false
-        foreach ($p in $MatchPatterns) { if ($k -match $p) { $matched = $true; break } }
+
+        foreach ($p in $MatchPatterns) {
+            if ($k -match $p) {
+                $matched = $true
+                break
+            }
+        }
+
         if (-not $matched) { continue }
+
         $excluded = $false
-        foreach ($p in $ExcludePatterns) { if ($k -match $p) { $excluded = $true; break } }
-        if (-not $excluded) { return [RbxMem.Rbx]::Offsets[$k] }
+
+        foreach ($p in $ExcludePatterns) {
+            if ($k -match $p) {
+                $excluded = $true
+                break
+            }
+        }
+
+        if (-not $excluded) {
+            return [RbxMem.Rbx]::Offsets[$k]
+        }
     }
+
     return [uint64]0
 }
 
 function Resolve-HealthOffsets {
-    $script:healthOffset = Get-ExactOffset @('Humanoid.Health','Humanoid.CurrentHealth','Humanoid.HealthValue','Character.Health','Health')
+    # Current health
+    $script:healthOffset = Get-ExactOffset @(
+        'Humanoid.Health',
+        'Humanoid.CurrentHealth',
+        'Humanoid.HealthValue',
+        'Character.Health',
+        'Health'
+    )
+
     if ($script:healthOffset -eq 0) {
-        $script:healthOffset = Get-OffsetByKeyRegex @('Humanoid.*Health','Character.*Health','CurrentHealth','HealthValue','^Health$') @('Max','Maximum','MaxHealth','HealthMax','Distance')
+        $script:healthOffset = Get-OffsetByKeyRegex @(
+            'Humanoid.*Health',
+            'Character.*Health',
+            'CurrentHealth',
+            'HealthValue',
+            '^Health$'
+        ) @(
+            'Max',
+            'Maximum',
+            'MaxHealth',
+            'HealthMax',
+            'Distance'
+        )
     }
-    $script:maxHealthOffset = Get-ExactOffset @('Humanoid.MaxHealth','Humanoid.HealthMax','Character.MaxHealth','Character.HealthMax','MaxHealth','HealthMax')
+
+    # Max health, optional
+    $script:maxHealthOffset = Get-ExactOffset @(
+        'Humanoid.MaxHealth',
+        'Humanoid.HealthMax',
+        'Character.MaxHealth',
+        'Character.HealthMax',
+        'MaxHealth',
+        'HealthMax'
+    )
+
     if ($script:maxHealthOffset -eq 0) {
-        $script:maxHealthOffset = Get-OffsetByKeyRegex @('Humanoid.*Max.*Health','Humanoid.*Health.*Max','Character.*Max.*Health','Character.*Health.*Max','MaxHealth','HealthMax','MaximumHealth')
+        $script:maxHealthOffset = Get-OffsetByKeyRegex @(
+            'Humanoid.*Max.*Health',
+            'Humanoid.*Health.*Max',
+            'Character.*Max.*Health',
+            'Character.*Health.*Max',
+            'MaxHealth',
+            'HealthMax',
+            'MaximumHealth'
+        )
+    }
+
+    if ($script:healthOffset -eq 0) {
+        Write-Host '[!] health offset not found; health bars and dead-player hiding disabled' -ForegroundColor Yellow
+    } else {
+        if ($script:maxHealthOffset -ne 0) {
+            Write-Host '[+] health offsets found: current + max' -ForegroundColor Green
+        } else {
+            Write-Host '[+] health offset found: current only, assuming 100 max' -ForegroundColor Green
+        }
     }
 }
 
@@ -539,192 +759,251 @@ $cachedOffsets = $null
 
 function Resolve-Offsets {
     if ($cachedOffsets) { return $cachedOffsets }
+
     try {
-        $req = @{ Uri = $OffsetsUrl; TimeoutSec = 15; ErrorAction = 'Stop' }
-        if ($PSVersionTable.PSVersion.Major -lt 6) { $req['UseBasicParsing'] = $true }
+        Write-Host "[*] fetching offsets..." -ForegroundColor Cyan
+
+        $req = @{
+            Uri = $OffsetsUrl
+            TimeoutSec = 15
+            ErrorAction = 'Stop'
+        }
+
+        if ($PSVersionTable.PSVersion.Major -lt 6) {
+            $req['UseBasicParsing'] = $true
+        }
+
         $resp = Invoke-WebRequest @req
         $txt = if ($resp -is [string]) { $resp } else { [string]$resp.Content }
+
         $t = Get-OffsetTable -Text $txt
+        Write-Host "[+] loaded $($t.Count) offsets" -ForegroundColor Green
+
         $cachedOffsets = $t
         return $t
-    } catch { throw }
+    } catch {
+        Write-Host "[!] offset fetch failed: $($_.Exception.Message)" -ForegroundColor Red
+        throw
+    }
 }
 
 function Connect-Roblox {
     param($Process)
+
     $o = Resolve-Offsets
     Set-Offsets -Table $o
+
     $missing = @(Get-MissingOffsets)
-    if ($missing.Count -gt 0) { throw ("Missing offsets: {0}" -f ($missing -join ', ')) }
+    if ($missing.Count -gt 0) {
+        throw ("Missing offsets: {0}" -f ($missing -join ', '))
+    }
+
     Resolve-HealthOffsets
+
     $h = [RbxMem.Mem]::Open($Process.Id)
-    if ($h -eq [IntPtr]::Zero) { throw "OpenProcess failed" }
+    if ($h -eq [IntPtr]::Zero) {
+        throw "OpenProcess failed"
+    }
+
     $base = [uint64]$Process.MainModule.BaseAddress.ToInt64()
-    return [pscustomobject]@{ Handle = $h; Pid = $Process.Id; BaseAddress = $base }
+    Write-Host ("[+] PID {0} base 0x{1:X}" -f $Process.Id, $base) -ForegroundColor Green
+
+    return [pscustomobject]@{
+        Handle = $h
+        Pid = $Process.Id
+        BaseAddress = $base
+    }
 }
 
 function Resolve-Game {
     param($Connection)
+
     $h = $Connection.Handle
+
     $fd = [RbxMem.Mem]::U64($h, [uint64]$Connection.BaseAddress + [RbxMem.Rbx]::OffsetOf('FakeDataModel.Pointer'))
     if ($fd -eq 0) { return $null }
+
     $dm = [RbxMem.Mem]::U64($h, $fd + [RbxMem.Rbx]::OffsetOf('FakeDataModel.RealDataModel'))
     if ($dm -eq 0 -or [RbxMem.Rbx]::ReadClass($h, $dm) -ne 'DataModel') { return $null }
+
     $pl = [RbxMem.Rbx]::FindChildByClass($h, $dm, 'Players')
     if ($pl -eq 0) { return $null }
+
     $lp = [RbxMem.Mem]::U64($h, $pl + [RbxMem.Rbx]::OffsetOf('Player.LocalPlayer'))
     $pid2 = [RbxMem.Mem]::U64($h, $dm + [RbxMem.Rbx]::OffsetOf('DataModel.PlaceId'))
-    return [pscustomobject]@{ DataModel = $dm; Players = $pl; LocalPlayer = $lp; LocalName = $(if ($lp -ne 0) { [RbxMem.Rbx]::ReadName($h, $lp) } else { $null }); PlaceId = $pid2 }
+
+    return [pscustomobject]@{
+        DataModel = $dm
+        Players = $pl
+        LocalPlayer = $lp
+        LocalName = $(if ($lp -ne 0) { [RbxMem.Rbx]::ReadName($h, $lp) } else { $null })
+        PlaceId = $pid2
+    }
 }
 
 function Test-Game {
     param($Connection, $Game)
+
     if (-not $Game -or $Game.Players -eq 0) { return $false }
+
     $h = $Connection.Handle
+
     if ([RbxMem.Rbx]::ReadClass($h, $Game.Players) -ne 'Players') { return $false }
+
     $lp = [RbxMem.Mem]::U64($h, $Game.Players + [RbxMem.Rbx]::OffsetOf('Player.LocalPlayer'))
     if ($lp -eq 0 -or [RbxMem.Rbx]::ReadClass($h, $lp) -ne 'Player') { return $false }
+
     $Game.LocalPlayer = $lp
     $Game.LocalName = [RbxMem.Rbx]::ReadName($h, $lp)
+
     return $true
 }
 
 function Rebuild-PlayerCache {
     param($Connection, $Game)
+
     $h = $Connection.Handle
+
     $list = New-Object System.Collections.Generic.List[object]
     $count = 0
     $localPrim = [uint64]0
+
     $miOff = [RbxMem.Rbx]::OffsetOf('Player.ModelInstance')
     $bpOff = [RbxMem.Rbx]::OffsetOf('BasePart.Primitive')
+
     $healthOff = $script:healthOffset
     $maxOff = $script:maxHealthOffset
 
     foreach ($ch in [RbxMem.Rbx]::Children($h, $Game.Players)) {
         if ([RbxMem.Rbx]::ReadClass($h, $ch) -ne 'Player') { continue }
+
         $count++
+
         $name = [RbxMem.Rbx]::ReadName($h, $ch)
         if ([string]::IsNullOrEmpty($name)) { $name = "Player" }
+
+        # Resolve local player root for distance scaling.
         $isLocal = ($name -eq $Game.LocalName) -or ($ch -eq $Game.LocalPlayer)
         if ($isLocal) {
             if ($localPrim -eq 0) {
                 $lmi = [RbxMem.Mem]::U64($h, $ch + $miOff)
                 if ($lmi -ne 0) {
                     $lrp = [RbxMem.Rbx]::FindChild($h, $lmi, 'HumanoidRootPart')
-                    if ($lrp -ne 0) { $localPrim = [RbxMem.Mem]::U64($h, $lrp + $bpOff) }
+                    if ($lrp -ne 0) {
+                        $localPrim = [RbxMem.Mem]::U64($h, $lrp + $bpOff)
+                    }
                 }
             }
+
             continue
         }
+
         $mi = [RbxMem.Mem]::U64($h, $ch + $miOff)
         if ($mi -eq 0) { continue }
-        $rp = 0; $hum = 0
-        foreach ($part in [RbxMem.Rbx]::Children($h, $mi)) {
-            if ($rp -eq 0) { if ([RbxMem.Rbx]::ReadName($h, $part) -eq 'HumanoidRootPart') { $rp = $part } }
-            if ($healthOff -ne 0 -and $hum -eq 0) { if ([RbxMem.Rbx]::ReadClass($h, $part) -eq 'Humanoid') { $hum = $part } }
-            if ($rp -ne 0 -and ($healthOff -eq 0 -or $hum -ne 0)) { break }
-        }
-        if ($rp -eq 0) { continue }
-        $prim = [RbxMem.Mem]::U64($h, $rp + $bpOff)
-        if ($prim -eq 0) { continue }
-        $hasHealth = $false; $health = 0.0; $maxHealth = 100.0
-        if ($healthOff -ne 0) {
-            if ($hum -eq 0) { continue }
-            $health = [RbxMem.Mem]::Float($h, $hum + $healthOff)
-            if ([float]::IsNaN($health) -or $health -le 0) { continue }
-            if ($maxOff -ne 0) { $maxHealth = [RbxMem.Mem]::Float($h, $hum + $maxOff) }
-            if ([float]::IsNaN($maxHealth) -or $maxHealth -le 0) { $maxHealth = 100.0 }
-            if ($health -gt $maxHealth) { $maxHealth = $health }
-            $hasHealth = $true
-        }
-        $list.Add([pscustomobject]@{ Name = $name; Prim = $prim; HasHealth = $hasHealth; Health = $health; MaxHealth = $maxHealth })
-    }
-    return @{ Entities = $list; Count = $count; LocalPrim = $localPrim }
-}
 
-function Add-EspOverlayType {
-    if (([System.Management.Automation.PSTypeName]'EspNs.EspOverlay').Type) { return }
-    $espCSharp = @'
-#pragma warning disable CS0618
-using System; using System.Collections.Generic; using System.Globalization; using System.Windows; using System.Windows.Media;
-namespace EspNs {
-    public class EspItem {
-        public bool ShowDot, ShowBox, ShowName, ShowDistance, ShowHealth, ShowHealthText;
-        public double X, Y, DotSize, BoxX, BoxY, BoxW, BoxH, HealthPct;
-        public string Name, DistanceText, HealthText;
-    }
-    public class EspOverlay : FrameworkElement {
-        private readonly List<EspItem> _items = new List<EspItem>();
-        private static readonly Pen BoxPen, DotPen;
-        private static readonly Brush DotBrush, HealthBgBrush, HealthHigh, HealthMid, HealthLow;
-        private static readonly Typeface Typeface;
-        private readonly Dictionary<string, FormattedText> _nameCache = new Dictionary<string, FormattedText>();
-        static EspOverlay() {
-            BoxPen = new Pen(Brushes.White, 1.0); DotPen = new Pen(Brushes.Black, 1.0); DotBrush = Brushes.White;
-            HealthBgBrush = new SolidColorBrush(Color.FromArgb(120, 0, 0, 0));
-            HealthHigh = new SolidColorBrush(Color.FromRgb(76, 175, 80)); HealthMid = new SolidColorBrush(Color.FromRgb(255, 193, 7)); HealthLow = new SolidColorBrush(Color.FromRgb(244, 67, 54));
-            Typeface = new Typeface("Segoe UI");
-            BoxPen.Freeze(); DotPen.Freeze(); DotBrush.Freeze(); HealthBgBrush.Freeze(); HealthHigh.Freeze(); HealthMid.Freeze(); HealthLow.Freeze();
-        }
-        public void ClearItems() { _items.Clear(); }
-        public void AddItem(EspItem item) { if (item != null) _items.Add(item); }
-        protected override Size MeasureOverride(Size availableSize) { return availableSize; }
-        protected override Size ArrangeOverride(Size finalSize) { return finalSize; }
-        private FormattedText GetNameText(string name) {
-            FormattedText ft; if (!_nameCache.TryGetValue(name, out ft)) {
-                ft = new FormattedText(name, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, Typeface, 12.0, Brushes.White); _nameCache[name] = ft;
-            } return ft;
-        }
-        private FormattedText MakeText(string text, double size, Brush brush) { return new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, Typeface, size, brush); }
-        protected override void OnRender(DrawingContext dc) {
-            foreach (var it in _items) {
-                if (it.ShowBox) { dc.DrawRectangle(null, BoxPen, new Rect(it.BoxX, it.BoxY, it.BoxW, it.BoxH)); }
-                if (it.ShowHealth) {
-                    double barW = Math.Max(2.0, it.BoxW * 0.08); double barX = it.BoxX - barW - 3.0; double barY = it.BoxY;
-                    double pct = it.HealthPct; if (pct < 0) pct = 0; if (pct > 1) pct = 1;
-                    double fillH = Math.Max(0.0, it.BoxH * pct); Brush fill = pct > 0.5 ? HealthHigh : (pct > 0.25 ? HealthMid : HealthLow);
-                    dc.DrawRectangle(HealthBgBrush, null, new Rect(barX, barY, barW, it.BoxH));
-                    dc.DrawRectangle(fill, null, new Rect(barX, barY + it.BoxH - fillH, barW, fillH));
-                }
-                if (it.ShowDot) { double r = it.DotSize / 2.0; dc.DrawEllipse(DotBrush, DotPen, new Point(it.X, it.Y), r, r); }
-                double textTop = it.BoxY;
-                if (it.ShowName && !string.IsNullOrEmpty(it.Name)) { var ft = GetNameText(it.Name); textTop -= ft.Height + 2.0; dc.DrawText(ft, new Point(it.X - ft.Width / 2.0, textTop)); }
-                if (it.ShowDistance && !string.IsNullOrEmpty(it.DistanceText)) { var ft = MakeText(it.DistanceText, 10.0, Brushes.LightGray); textTop -= ft.Height + 1.0; dc.DrawText(ft, new Point(it.X - ft.Width / 2.0, textTop)); }
-                if (it.ShowHealthText && !string.IsNullOrEmpty(it.HealthText)) {
-                    double barW = Math.Max(2.0, it.BoxW * 0.08); var ft = MakeText(it.HealthText, 10.0, Brushes.White);
-                    dc.DrawText(ft, new Point(it.BoxX - barW - ft.Width - 6.0, it.BoxY + it.BoxH / 2.0 - ft.Height / 2.0));
+        $rp = 0
+        $hum = 0
+
+        foreach ($part in [RbxMem.Rbx]::Children($h, $mi)) {
+            if ($rp -eq 0) {
+                $partName = [RbxMem.Rbx]::ReadName($h, $part)
+                if ($partName -eq 'HumanoidRootPart') {
+                    $rp = $part
                 }
             }
+
+            if ($healthOff -ne 0 -and $hum -eq 0) {
+                $partClass = [RbxMem.Rbx]::ReadClass($h, $part)
+                if ($partClass -eq 'Humanoid') {
+                    $hum = $part
+                }
+            }
+
+            if ($rp -ne 0 -and ($healthOff -eq 0 -or $hum -ne 0)) {
+                break
+            }
         }
+
+        if ($rp -eq 0) { continue }
+
+        $prim = [RbxMem.Mem]::U64($h, $rp + $bpOff)
+        if ($prim -eq 0) { continue }
+
+        $hasHealth = $false
+        $health = 0.0
+        $maxHealth = 100.0
+
+        # Built-in health check.
+        if ($healthOff -ne 0) {
+            if ($hum -eq 0) {
+                # No Humanoid means not alive / not loaded.
+                continue
+            }
+
+            $health = [RbxMem.Mem]::Float($h, $hum + $healthOff)
+
+            if ([float]::IsNaN($health) -or $health -le 0) {
+                # Dead player: remove from overlay.
+                continue
+            }
+
+            if ($maxOff -ne 0) {
+                $maxHealth = [RbxMem.Mem]::Float($h, $hum + $maxOff)
+            }
+
+            if ([float]::IsNaN($maxHealth) -or $maxHealth -le 0) {
+                $maxHealth = 100.0
+            }
+
+            if ($health -gt $maxHealth) {
+                $maxHealth = $health
+            }
+
+            $hasHealth = $true
+        }
+
+        $list.Add([pscustomobject]@{
+            Name = $name
+            Prim = $prim
+            HasHealth = $hasHealth
+            Health = $health
+            MaxHealth = $maxHealth
+        })
     }
-}
-'@
-    $wanted = @('PresentationFramework', 'PresentationCore', 'WindowsBase', 'System.Xaml')
-    $loaded = [AppDomain]::CurrentDomain.GetAssemblies()
-    $refPaths = New-Object System.Collections.Generic.List[string]
-    foreach ($name in $wanted) { $asm = $loaded | Where-Object { $_.GetName().Name -eq $name } | Select-Object -First 1; if ($asm -and $asm.Location) { $refPaths.Add($asm.Location) } }
-    if ($refPaths.Count -gt 0) { try { Add-Type -TypeDefinition $espCSharp -ReferencedAssemblies $refPaths.ToArray() -ErrorAction Stop; return } catch { } }
-    try { Add-Type -TypeDefinition $espCSharp -ReferencedAssemblies $wanted -ErrorAction Stop; return } catch { }
-    Add-Type -TypeDefinition $espCSharp -ErrorAction Stop
+
+    return @{
+        Entities = $list
+        Count = $count
+        LocalPrim = $localPrim
+    }
 }
 
 $script:overlayInitialized = $false
 $script:window = $null
-$script:overlayControl = $null
+$script:canvas = $null
+$script:playerVisuals = @{}
 
 function Sync-OverlayGeometry {
     param($hwnd)
+
     if (-not $script:window) { return }
+
     $cr = New-Object Win32Helper+RECT
     if (-not [Win32Helper]::GetClientRect($hwnd, [ref]$cr)) { return }
+
     $pt = New-Object Win32Helper+POINT
     if (-not [Win32Helper]::ClientToScreen($hwnd, [ref]$pt)) { return }
+
     $dpi = [Win32Helper]::GetDpiForWindow($hwnd)
     if ($dpi -eq 0) { $dpi = 96 }
+
     $scale = $dpi / 96.0
+
     $w = ($cr.Right - $cr.Left) / $scale
     $h = ($cr.Bottom - $cr.Top) / $scale
+
     if ($w -lt 50 -or $h -lt 50) { return }
+
     $script:window.Left = $pt.X / $scale
     $script:window.Top = $pt.Y / $scale
     $script:window.Width = $w
@@ -733,270 +1012,947 @@ function Sync-OverlayGeometry {
 
 function Initialize-Overlay {
     param($Process)
+
     if ($script:overlayInitialized) { return }
+
     try {
         Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase -ErrorAction Stop
-        Add-EspOverlayType
-        $script:window = New-Object System.Windows.Window
-        $script:window.WindowStyle = [System.Windows.WindowStyle]::None
-        $script:window.AllowsTransparency = $true
-        $script:window.Background = [System.Windows.Media.Brushes]::Transparent
-        $script:window.Topmost = $true
-        $script:window.ShowInTaskbar = $false
-        $script:window.IsHitTestVisible = $false
-        $script:window.ResizeMode = [System.Windows.ResizeMode]::NoResize
-        $script:window.UseLayoutRounding = $true
-        $script:window.SnapsToDevicePixels = $true
-        $script:window.Focusable = $false
-        $script:overlayControl = New-Object EspNs.EspOverlay
-        $script:window.Content = $script:overlayControl
-        try { [System.Windows.Media.TextOptions]::SetTextFormattingMode($script:overlayControl, [System.Windows.Media.TextFormattingMode]::Display) } catch { }
+
+        $xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="RobloxOverlay"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        IsHitTestVisible="False"
+        ResizeMode="NoResize"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
+    <Canvas Name="OverlayCanvas" />
+</Window>
+"@
+
+        $r = New-Object System.Xml.XmlNodeReader ([xml]$xaml)
+        $script:window = [Windows.Markup.XamlReader]::Load($r)
+
+        if (-not $script:window) {
+            throw "WPF Window failed to initialize (null). Ensure PowerShell is running in STA mode."
+        }
+
+        $script:canvas = $script:window.FindName("OverlayCanvas")
+        if (-not $script:canvas) {
+            throw "Canvas not found in XAML."
+        }
+
         $hwnd = $Process.MainWindowHandle
-        if ($hwnd -eq [IntPtr]::Zero) { $script:window.Width = 800; $script:window.Height = 600 } else { Sync-OverlayGeometry -hwnd $hwnd }
+        if ($hwnd -eq [IntPtr]::Zero) {
+            $script:window.Left = 0
+            $script:window.Top = 0
+            $script:window.Width = 800
+            $script:window.Height = 600
+        } else {
+            Sync-OverlayGeometry -hwnd $hwnd
+        }
+
+        # Create handle before showing so we can hide it from Alt+Tab and capture.
         $helper = New-Object System.Windows.Interop.WindowInteropHelper($script:window)
         $hwnd = $helper.EnsureHandle()
+
+        if ($hwnd -eq [IntPtr]::Zero) {
+            throw "Failed to get overlay window handle."
+        }
+
         $ex = [Win32Helper]::GetWindowLong($hwnd, [Win32Helper]::GWL_EXSTYLE)
         $ex = $ex -bor [Win32Helper]::WS_EX_TRANSPARENT -bor [Win32Helper]::WS_EX_LAYERED -bor [Win32Helper]::WS_EX_NOACTIVATE
         [void][Win32Helper]::SetWindowLong($hwnd, [Win32Helper]::GWL_EXSTYLE, $ex)
+
         Set-WindowNoAltTab -Hwnd $hwnd
         Set-WindowExcludedFromCapture -Hwnd $hwnd
+
         $script:window.Show()
+
+        # Re-apply after showing; some properties can be touched by WPF during first show.
         Set-WindowNoAltTab -Hwnd $hwnd
         Set-WindowExcludedFromCapture -Hwnd $hwnd
+
         $script:overlayInitialized = $true
+        Write-Host '[+] overlay up (fast root ESP, freshest-matrix camera sync, capture-excluded)' -ForegroundColor Green
     } catch {
-        if ($script:window) { try { $script:window.Close() } catch { } }
-        $script:window = $null
+        Write-Host "[!] overlay init failed: $($_.Exception.Message)" -ForegroundColor Red
+
+        if ($script:window) {
+            try { $script:window.Close() } catch { }
+            $script:window = $null
+        }
     }
 }
 
 function Clear-AllVisuals {
-    if ($script:overlayControl) {
-        try { $script:overlayControl.ClearItems(); $script:overlayControl.InvalidateVisual() } catch { }
+    if ($script:canvas) {
+        try { $script:canvas.Children.Clear() } catch { }
+    }
+
+    $script:playerVisuals.Clear()
+}
+
+function Remove-PlayerVisual {
+    param($vis)
+
+    if (-not $vis) { return }
+
+    foreach ($k in @('Dot', 'Box', 'Name', 'HealthBg', 'HealthFill')) {
+        if ($vis[$k]) {
+            try { $null = $script:canvas.Children.Remove($vis[$k]) } catch { }
+            $vis[$k] = $null
+        }
     }
 }
 
+function Set-ElementVisible {
+    param($el, [bool]$show)
+
+    if (-not $el) { return }
+
+    if ($show) {
+        $el.Visibility = [System.Windows.Visibility]::Visible
+    } else {
+        $el.Visibility = [System.Windows.Visibility]::Collapsed
+    }
+}
+
+function Get-PlayerVisual {
+    param([string]$Name)
+
+    if (-not $script:playerVisuals.ContainsKey($Name)) {
+        $script:playerVisuals[$Name] = @{
+            Dot = $null
+            Box = $null
+            Name = $null
+            HealthBg = $null
+            HealthFill = $null
+        }
+    }
+
+    return $script:playerVisuals[$Name]
+}
+
+function Ensure-OverlayBrushes {
+    if (-not $script:brushGreen) {
+        $script:brushGreen = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb(76, 175, 80))
+    }
+
+    if (-not $script:brushYellow) {
+        $script:brushYellow = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb(255, 193, 7))
+    }
+
+    if (-not $script:brushRed) {
+        $script:brushRed = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb(244, 67, 54))
+    }
+
+    if (-not $script:brushHealthBg) {
+        $script:brushHealthBg = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromArgb(100, 0, 0, 0))
+    }
+}
+
+function Ensure-Dot {
+    param($vis)
+
+    if (-not $vis.Dot) {
+        $e = New-Object System.Windows.Shapes.Ellipse
+        $e.Fill = [System.Windows.Media.Brushes]::White
+        $e.Stroke = [System.Windows.Media.Brushes]::Black
+        [System.Windows.Controls.Canvas]::SetZIndex($e, 3)
+        $null = $script:canvas.Children.Add($e)
+        $vis.Dot = $e
+    }
+
+    return $vis.Dot
+}
+
+function Ensure-Box {
+    param($vis)
+
+    if (-not $vis.Box) {
+        $rc = New-Object System.Windows.Shapes.Rectangle
+        $rc.Stroke = [System.Windows.Media.Brushes]::White
+        $rc.StrokeThickness = 1.0
+        $rc.RadiusX = 2.0
+        $rc.RadiusY = 2.0
+        [System.Windows.Controls.Canvas]::SetZIndex($rc, 0)
+        $null = $script:canvas.Children.Add($rc)
+        $vis.Box = $rc
+    }
+
+    return $vis.Box
+}
+
+function Ensure-Name {
+    param($vis)
+
+    if (-not $vis.Name) {
+        $tb = New-Object System.Windows.Controls.TextBlock
+        $tb.Foreground = [System.Windows.Media.Brushes]::White
+        $tb.FontFamily = New-Object System.Windows.Media.FontFamily("Segoe UI")
+        $tb.FontWeight = [System.Windows.FontWeights]::SemiBold
+        $tb.FontSize = 11
+        [System.Windows.Controls.Canvas]::SetZIndex($tb, 4)
+        $null = $script:canvas.Children.Add($tb)
+        $vis.Name = $tb
+    }
+
+    return $vis.Name
+}
+
+function Ensure-HealthBg {
+    param($vis)
+
+    Ensure-OverlayBrushes
+
+    if (-not $vis.HealthBg) {
+        $rc = New-Object System.Windows.Shapes.Rectangle
+        $rc.Fill = $script:brushHealthBg
+        $rc.Stroke = [System.Windows.Media.Brushes]::Black
+        $rc.StrokeThickness = 0.5
+        $rc.RadiusX = 1.0
+        $rc.RadiusY = 1.0
+        [System.Windows.Controls.Canvas]::SetZIndex($rc, 1)
+        $null = $script:canvas.Children.Add($rc)
+        $vis.HealthBg = $rc
+    }
+
+    return $vis.HealthBg
+}
+
+function Ensure-HealthFill {
+    param($vis)
+
+    Ensure-OverlayBrushes
+
+    if (-not $vis.HealthFill) {
+        $rc = New-Object System.Windows.Shapes.Rectangle
+        $rc.Fill = $script:brushGreen
+        $rc.RadiusX = 1.0
+        $rc.RadiusY = 1.0
+        [System.Windows.Controls.Canvas]::SetZIndex($rc, 2)
+        $null = $script:canvas.Children.Add($rc)
+        $vis.HealthFill = $rc
+    }
+
+    return $vis.HealthFill
+}
+
 function Test-AnyVisualEnabled {
-    return ($script:showDots -or $script:showBoxes -or $script:showNames -or $script:showHealth -or $script:showDistance -or $script:showHealthText)
+    return ($script:showDots -or $script:showBoxes -or $script:showNames -or $script:showHealth)
 }
 
 function Initialize-ClickGUI {
     try {
         Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase -ErrorAction Stop
+
         $menuXaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Monitor" WindowStyle="None" AllowsTransparency="True" Background="Transparent"
-        Topmost="True" ShowInTaskbar="False" ShowActivated="False" Width="210" SizeToContent="Height" ResizeMode="NoResize">
+        Title="Monitor"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        Topmost="True"
+        ShowInTaskbar="False"
+        ShowActivated="False"
+        Width="210"
+        SizeToContent="Height"
+        ResizeMode="NoResize"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
     <Window.Resources>
         <Style x:Key="MonitorToggle" TargetType="CheckBox">
-            <Setter Property="Margin" Value="0,4,0,0"/><Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox">
-                <StackPanel Orientation="Horizontal" Cursor="Hand">
-                    <Border x:Name="ToggleBorder" Width="36" Height="18" CornerRadius="9" Background="#555555">
-                        <Ellipse x:Name="ToggleThumb" Width="14" Height="14" Fill="White" HorizontalAlignment="Left" Margin="2,0,0,0"/>
-                    </Border>
-                    <TextBlock Text="{TemplateBinding Content}" Foreground="White" Margin="10,0,0,0" VerticalAlignment="Center" FontSize="13"/>
-                </StackPanel>
-                <ControlTemplate.Triggers><Trigger Property="IsChecked" Value="True"><Setter TargetName="ToggleBorder" Property="Background" Value="#4CAF50"/><Setter TargetName="ToggleThumb" Property="HorizontalAlignment" Value="Right"/><Setter TargetName="ToggleThumb" Property="Margin" Value="0,0,2,0"/></Trigger></ControlTemplate.Triggers>
-            </ControlTemplate></Setter.Value></Setter>
+            <Setter Property="Margin" Value="0,4,0,0"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <StackPanel Orientation="Horizontal" Cursor="Hand">
+                            <Border x:Name="ToggleBorder"
+                                    Width="36"
+                                    Height="18"
+                                    CornerRadius="9"
+                                    Background="#555555"
+                                    BorderThickness="0">
+                                <Ellipse x:Name="ToggleThumb"
+                                         Width="14"
+                                         Height="14"
+                                         Fill="White"
+                                         HorizontalAlignment="Left"
+                                         Margin="2,0,0,0"/>
+                            </Border>
+                            <TextBlock Text="{TemplateBinding Content}"
+                                       Foreground="White"
+                                       Margin="10,0,0,0"
+                                       VerticalAlignment="Center"
+                                       FontSize="13"/>
+                        </StackPanel>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="ToggleBorder" Property="Background" Value="#4CAF50"/>
+                                <Setter TargetName="ToggleThumb" Property="HorizontalAlignment" Value="Right"/>
+                                <Setter TargetName="ToggleThumb" Property="Margin" Value="0,0,2,0"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
         </Style>
     </Window.Resources>
+
     <Border CornerRadius="10" Background="#F21B1B1B" BorderBrush="#3A3A3A" BorderThickness="1">
         <StackPanel Margin="14,10,14,12">
+
             <Border x:Name="DragBar" Background="#01000000" Cursor="SizeAll" Padding="0,0,0,8">
-                <TextBlock Text="MONITOR" Foreground="#4CAF50" FontFamily="Segoe UI" FontWeight="SemiBold" FontSize="12" HorizontalAlignment="Center"/>
+                <TextBlock Text="MONITOR"
+                           Foreground="#4CAF50"
+                           FontFamily="Segoe UI"
+                           FontWeight="SemiBold"
+                           FontSize="12"
+                           HorizontalAlignment="Center"/>
             </Border>
-            <CheckBox x:Name="DotsToggle" Style="{StaticResource MonitorToggle}" Content="Show Dots" IsChecked="False"/>
-            <CheckBox x:Name="BoxesToggle" Style="{StaticResource MonitorToggle}" Content="Show Boxes" IsChecked="True"/>
-            <CheckBox x:Name="NamesToggle" Style="{StaticResource MonitorToggle}" Content="Show Names" IsChecked="True"/>
-            <CheckBox x:Name="HealthToggle" Style="{StaticResource MonitorToggle}" Content="Show Health Bar" IsChecked="True"/>
-            <CheckBox x:Name="DistToggle" Style="{StaticResource MonitorToggle}" Content="Show Distance" IsChecked="True"/>
-            <CheckBox x:Name="HpTxtToggle" Style="{StaticResource MonitorToggle}" Content="Show Health Text" IsChecked="False"/>
+
+            <CheckBox x:Name="DotsToggle"
+                      Style="{StaticResource MonitorToggle}"
+                      Content="Show Dots"
+                      Foreground="White"
+                      FontFamily="Segoe UI"
+                      FontSize="13"
+                      IsChecked="True"/>
+
+            <CheckBox x:Name="BoxesToggle"
+                      Style="{StaticResource MonitorToggle}"
+                      Content="Show Boxes"
+                      Foreground="White"
+                      FontFamily="Segoe UI"
+                      FontSize="13"
+                      IsChecked="True"/>
+
+            <CheckBox x:Name="NamesToggle"
+                      Style="{StaticResource MonitorToggle}"
+                      Content="Show Names"
+                      Foreground="White"
+                      FontFamily="Segoe UI"
+                      FontSize="13"
+                      IsChecked="True"/>
+
+            <CheckBox x:Name="HealthToggle"
+                      Style="{StaticResource MonitorToggle}"
+                      Content="Show Health"
+                      Foreground="White"
+                      FontFamily="Segoe UI"
+                      FontSize="13"
+                      IsChecked="True"/>
+
+            <TextBlock Text="INSERT opens/closes | dead players hidden"
+                       Foreground="#777777"
+                       FontSize="10"
+                       TextWrapping="Wrap"
+                       HorizontalAlignment="Center"
+                       Margin="0,10,0,0"/>
         </StackPanel>
     </Border>
 </Window>
 "@
+
         $r = New-Object System.Xml.XmlNodeReader ([xml]$menuXaml)
         $script:menuWindow = [Windows.Markup.XamlReader]::Load($r)
-        if (-not $script:menuWindow) { return }
+
+        if (-not $script:menuWindow) {
+            Write-Host "[!] Click GUI failed to initialize (null)." -ForegroundColor Red
+            return
+        }
+
+        # Drag only from the title bar.
         $dragBar = $script:menuWindow.FindName("DragBar")
-        if ($dragBar) { $dragBar.Add_MouseLeftButtonDown({ try { $script:menuWindow.DragMove() } catch { } }) }
+        if ($dragBar) {
+            $dragBar.Add_MouseLeftButtonDown({
+                param($sender, $e)
+                try {
+                    $script:menuWindow.DragMove()
+                } catch { }
+            })
+        }
+
         $dotsToggle = $script:menuWindow.FindName("DotsToggle")
         $boxesToggle = $script:menuWindow.FindName("BoxesToggle")
         $namesToggle = $script:menuWindow.FindName("NamesToggle")
         $healthToggle = $script:menuWindow.FindName("HealthToggle")
-        $distToggle = $script:menuWindow.FindName("DistToggle")
-        $hpTxtToggle = $script:menuWindow.FindName("HpTxtToggle")
-        if ($dotsToggle) { $dotsToggle.IsChecked = $script:showDots; $dotsToggle.Add_Checked({ $script:showDots = $true }); $dotsToggle.Add_Unchecked({ $script:showDots = $false; if (-not (Test-AnyVisualEnabled)) { Clear-AllVisuals } }) }
-        if ($boxesToggle) { $boxesToggle.IsChecked = $script:showBoxes; $boxesToggle.Add_Checked({ $script:showBoxes = $true }); $boxesToggle.Add_Unchecked({ $script:showBoxes = $false; if (-not (Test-AnyVisualEnabled)) { Clear-AllVisuals } }) }
-        if ($namesToggle) { $namesToggle.IsChecked = $script:showNames; $namesToggle.Add_Checked({ $script:showNames = $true }); $namesToggle.Add_Unchecked({ $script:showNames = $false; if (-not (Test-AnyVisualEnabled)) { Clear-AllVisuals } }) }
-        if ($healthToggle) { $healthToggle.IsChecked = $script:showHealth; $healthToggle.Add_Checked({ $script:showHealth = $true }); $healthToggle.Add_Unchecked({ $script:showHealth = $false; if (-not (Test-AnyVisualEnabled)) { Clear-AllVisuals } }) }
-        if ($distToggle) { $distToggle.IsChecked = $script:showDistance; $distToggle.Add_Checked({ $script:showDistance = $true }); $distToggle.Add_Unchecked({ $script:showDistance = $false; if (-not (Test-AnyVisualEnabled)) { Clear-AllVisuals } }) }
-        if ($hpTxtToggle) { $hpTxtToggle.IsChecked = $script:showHealthText; $hpTxtToggle.Add_Checked({ $script:showHealthText = $true }); $hpTxtToggle.Add_Unchecked({ $script:showHealthText = $false; if (-not (Test-AnyVisualEnabled)) { Clear-AllVisuals } }) }
-        $helper = New-Object System.Windows.Interop.WindowInteropHelper($script:menuWindow)
-        $hwnd = $helper.EnsureHandle()
-        Set-WindowNoAltTab -Hwnd $hwnd
-        Set-WindowExcludedFromCapture -Hwnd $hwnd
-    } catch { }
+
+        if ($dotsToggle) {
+            $dotsToggle.IsChecked = $script:showDots
+
+            $dotsToggle.Add_Checked({
+                $script:showDots = $true
+            })
+
+            $dotsToggle.Add_Unchecked({
+                $script:showDots = $false
+                if (-not (Test-AnyVisualEnabled)) { Clear-AllVisuals }
+            })
+        }
+
+        if ($boxesToggle) {
+            $boxesToggle.IsChecked = $script:showBoxes
+
+            $boxesToggle.Add_Checked({
+                $script:showBoxes = $true
+            })
+
+            $boxesToggle.Add_Unchecked({
+                $script:showBoxes = $false
+                if (-not (Test-AnyVisualEnabled)) { Clear-AllVisuals }
+            })
+        }
+
+        if ($namesToggle) {
+            $namesToggle.IsChecked = $script:showNames
+
+            $namesToggle.Add_Checked({
+                $script:showNames = $true
+            })
+
+            $namesToggle.Add_Unchecked({
+                $script:showNames = $false
+                if (-not (Test-AnyVisualEnabled)) { Clear-AllVisuals }
+            })
+        }
+
+        if ($healthToggle) {
+            $healthToggle.IsChecked = $script:showHealth
+
+            $healthToggle.Add_Checked({
+                $script:showHealth = $true
+            })
+
+            $healthToggle.Add_Unchecked({
+                $script:showHealth = $false
+                if (-not (Test-AnyVisualEnabled)) { Clear-AllVisuals }
+            })
+        }
+
+        # Hide menu from Alt+Tab and capture before showing.
+        try {
+            $helper = New-Object System.Windows.Interop.WindowInteropHelper($script:menuWindow)
+            $hwnd = $helper.EnsureHandle()
+
+            if ($hwnd -ne [IntPtr]::Zero) {
+                Set-WindowNoAltTab -Hwnd $hwnd
+                Set-WindowExcludedFromCapture -Hwnd $hwnd
+            }
+        } catch { }
+
+        Write-Host '[+] click gui initialized (Press INSERT to toggle)' -ForegroundColor Green
+    } catch {
+        Write-Host "[!] click gui init failed: $($_.Exception.Message)" -ForegroundColor Red
+    }
 }
 
 function Update-Overlay {
     param($Connection, $Cache)
-    if (-not $script:overlayInitialized -or -not $script:window -or -not $script:overlayControl) { return }
-    if (-not (Test-AnyVisualEnabled)) { Clear-AllVisuals; return }
-    if ($process -and $process.MainWindowHandle -ne [IntPtr]::Zero) { Sync-OverlayGeometry -hwnd $process.MainWindowHandle }
+
+    if (-not $script:overlayInitialized -or -not $script:window -or -not $script:canvas) {
+        return
+    }
+
+    if (-not (Test-AnyVisualEnabled)) {
+        Clear-AllVisuals
+        return
+    }
+
+    if ($process -and $process.MainWindowHandle -ne [IntPtr]::Zero) {
+        Sync-OverlayGeometry -hwnd $process.MainWindowHandle
+    }
+
     $h = $Connection.Handle
+
     $veOff = [RbxMem.Rbx]::OffsetOf('VisualEngine.Pointer')
     $vmOff = [RbxMem.Rbx]::OffsetOf('VisualEngine.ViewMatrix')
+
     $vmAddr = 0
-    if ($veOff -gt 0) { $ve = [RbxMem.Mem]::U64($h, [uint64]$Connection.BaseAddress + $veOff); if ($ve -gt 0) { $vmAddr = $ve + $vmOff } }
+    if ($veOff -gt 0) {
+        $ve = [RbxMem.Mem]::U64($h, [uint64]$Connection.BaseAddress + $veOff)
+        if ($ve -gt 0) {
+            $vmAddr = $ve + $vmOff
+        }
+    }
+
     if ($vmAddr -eq 0) { return }
+
     $posOff = [RbxMem.Rbx]::OffsetOf('Primitive.Position')
+
     $sw = [single]$script:window.Width
     $sh = [single]$script:window.Height
-    if ([float]::IsNaN($sw) -or [float]::IsNaN($sh) -or $sw -lt 50 -or $sh -lt 50) { return }
-    $localPos = $null; $localPrim = [uint64]0
-    if ($Cache.LocalPrim) { $localPrim = [uint64]$Cache.LocalPrim }
-    if ($localPrim -ne 0) { $localPos = [RbxMem.Rbx]::ReadPosition($h, $localPrim, $posOff) }
 
-    # Read positions first
+    # Local player position for distance sanity checking.
+    $localPos = $null
+    $localPrim = [uint64]0
+
+    if ($Cache.LocalPrim) {
+        $localPrim = [uint64]$Cache.LocalPrim
+    }
+
+    if ($localPrim -ne 0) {
+        $localPos = [RbxMem.Rbx]::ReadPosition($h, $localPrim, $posOff)
+    }
+
+    # ---- CAMERA DRIFT FIX ----
+    # Read all world positions FIRST, then read the view matrix LAST.
+    # This makes the camera matrix as fresh as possible relative to the positions.
     $items = New-Object System.Collections.Generic.List[object]
+
     foreach ($ent in $Cache.Entities) {
         $rootPos = [RbxMem.Rbx]::ReadPosition($h, $ent.Prim, $posOff)
         if ($null -eq $rootPos) { continue }
-        $items.Add([pscustomobject]@{ Ent = $ent; Pos = $rootPos })
-    }
-    if ($items.Count -eq 0) { Clear-AllVisuals; return }
 
-    # Read matrix last for freshest camera sync
+        $items.Add([pscustomobject]@{
+            Ent = $ent
+            Pos = $rootPos
+        })
+    }
+
+    if ($items.Count -eq 0) {
+        Clear-AllVisuals
+        return
+    }
+
+    # Read matrix twice and use the second/freshest read.
     $vm = [RbxMem.Rbx]::ReadMatrix($h, $vmAddr)
     if ($null -eq $vm) { return }
+
     $vm2 = [RbxMem.Rbx]::ReadMatrix($h, $vmAddr)
     if ($null -ne $vm2) { $vm = $vm2 }
 
+    # Vertical projection scale from the view/projection matrix.
     $projY = 0.0
-    try { $projY = [math]::Sqrt(($vm[4] * $vm[4]) + ($vm[5] * $vm[5]) + ($vm[6] * $vm[6])) } catch { }
-    if ([float]::IsNaN($projY) -or $projY -lt 0.05 -or $projY -gt 50.0) { $projY = 0.0 }
+    try {
+        $projY = [math]::Sqrt(
+            ($vm[4] * $vm[4]) +
+            ($vm[5] * $vm[5]) +
+            ($vm[6] * $vm[6])
+        )
+    } catch {
+        $projY = 0.0
+    }
 
-    $script:overlayControl.ClearItems()
-    $worldHeight = 5.0; $rootTopFraction = 0.42; $rootBottomFraction = 0.58
+    if ([float]::IsNaN($projY) -or $projY -lt 0.05 -or $projY -gt 50.0) {
+        $projY = 0.0
+    }
+
+    $active = @{}
+
+    # Tuning. If boxes feel too tall/short, adjust this.
+    $worldHeight = 5.0
+
+    # HumanoidRootPart is usually around hips/waist.
+    # More of the box should be below the root than above it.
+    $rootTopFraction = 0.42
+    $rootBottomFraction = 0.58
 
     foreach ($item in $items) {
-        $ent = $item.Ent; $rootPos = $item.Pos
+        $ent = $item.Ent
+        $rootPos = $item.Pos
+
         $rootSp = [RbxMem.Rbx]::Project($vm, $rootPos, $sw, $sh)
         if ($null -eq $rootSp) { continue }
+
+        $active[$ent.Name] = $true
+
+        $vis = Get-PlayerVisual -Name $ent.Name
+
+        # Distance selection.
         $wDepth = [single]$rootSp[2]
-        if ([float]::IsNaN($wDepth) -or $wDepth -lt 1.0) { $wDepth = 1.0 }
+        if ([float]::IsNaN($wDepth) -or $wDepth -lt 1.0) {
+            $wDepth = 1.0
+        }
+
         $distance = $wDepth
+
         if ($localPos) {
-            $dx = $rootPos[0] - $localPos[0]; $dy = $rootPos[1] - $localPos[1]; $dz = $rootPos[2] - $localPos[2]
+            $dx = $rootPos[0] - $localPos[0]
+            $dy = $rootPos[1] - $localPos[1]
+            $dz = $rootPos[2] - $localPos[2]
+
             $localDist = [math]::Sqrt(($dx * $dx) + ($dy * $dy) + ($dz * $dz))
+
             if (-not [float]::IsNaN($localDist) -and $localDist -gt 0.5) {
-                if ($wDepth -lt ($localDist * 0.6)) { $distance = $localDist } else { $distance = $wDepth }
+                # If projected depth looks inverted / too small, use local distance.
+                if ($wDepth -lt ($localDist * 0.6)) {
+                    $distance = $localDist
+                } else {
+                    $distance = $wDepth
+                }
             }
         }
+
         if ($distance -lt 1.0) { $distance = 1.0 }
         if ($distance -gt 5000.0) { $distance = 5000.0 }
-        if ($projY -gt 0.0) { $boxH = ($sh / 2.0) * $projY * $worldHeight / $distance } else { $boxH = 1800.0 / $distance }
-        if ([float]::IsNaN($boxH) -or $boxH -le 0.0) { $boxH = 8.0 }
+
+        # Proper perspective scaling.
+        if ($projY -gt 0.0) {
+            $boxH = ($sh / 2.0) * $projY * $worldHeight / $distance
+        } else {
+            # Fallback if matrix projection scale cannot be read.
+            $boxH = 1800.0 / $distance
+        }
+
+        if ([float]::IsNaN($boxH) -or $boxH -le 0.0) {
+            $boxH = 8.0
+        }
+
+        # Clamp so near players do not become absurd and far players remain visible.
         $boxH = [math]::Max(5.0, [math]::Min(420.0, $boxH))
+
         $boxW = [math]::Max(5.0, $boxH * 0.48)
+
         $topY = $rootSp[1] - ($boxH * $rootTopFraction)
         $bottomY = $rootSp[1] + ($boxH * $rootBottomFraction)
+
+        # Reconstruct box height after placement.
         $boxH = $bottomY - $topY
         if ($boxH -lt 5.0) { $boxH = 5.0 }
+
         $boxX = $rootSp[0] - ($boxW / 2.0)
-        $esp = New-Object EspNs.EspItem
-        $esp.X = $rootSp[0]; $esp.Y = $rootSp[1]; $esp.DotSize = [math]::Max(3.0, [math]::Min(12.0, $boxH * 0.075))
-        $esp.BoxX = $boxX; $esp.BoxY = $topY; $esp.BoxW = $boxW; $esp.BoxH = $boxH; $esp.Name = $ent.Name
-        $esp.ShowDot = $script:showDots; $esp.ShowBox = $script:showBoxes; $esp.ShowName = $script:showNames
-        $esp.ShowDistance = $script:showDistance; $esp.ShowHealth = $script:showHealth -and $ent.HasHealth; $esp.ShowHealthText = $script:showHealthText -and $ent.HasHealth
-        if ($esp.ShowDistance) { $esp.DistanceText = "[{0:N0}m]" -f [math]::Round($distance) }
-        if ($ent.HasHealth) {
-            $max = [single]$ent.MaxHealth; if ($max -le 0) { $max = 100.0 }
-            $hp = [single]$ent.Health; if ($hp -lt 0) { $hp = 0.0 }; if ($hp -gt $max) { $max = $hp }
-            $pct = $hp / $max; if ([float]::IsNaN($pct) -or $pct -lt 0) { $pct = 0 }; if ($pct -gt 1) { $pct = 1 }
-            $esp.HealthPct = $pct
-            if ($esp.ShowHealthText) { $esp.HealthText = "{0:N0}" -f [math]::Round($hp) }
+
+        $dotSize = [math]::Max(3.0, [math]::Min(12.0, $boxH * 0.075))
+
+        # Dot
+        if ($script:showDots) {
+            $dot = Ensure-Dot $vis
+            Set-ElementVisible $dot $true
+
+            $dot.Width = $dotSize
+            $dot.Height = $dotSize
+            $dot.StrokeThickness = [math]::Max(0.65, $dotSize * 0.14)
+
+            [System.Windows.Controls.Canvas]::SetLeft($dot, $rootSp[0] - $dotSize / 2.0)
+            [System.Windows.Controls.Canvas]::SetTop($dot, $rootSp[1] - $dotSize / 2.0)
+        } else {
+            Set-ElementVisible $vis.Dot $false
         }
-        $script:overlayControl.AddItem($esp)
+
+        # Box
+        if ($script:showBoxes) {
+            $box = Ensure-Box $vis
+            Set-ElementVisible $box $true
+
+            $box.Width = $boxW
+            $box.Height = $boxH
+
+            [System.Windows.Controls.Canvas]::SetLeft($box, $boxX)
+            [System.Windows.Controls.Canvas]::SetTop($box, $topY)
+        } else {
+            Set-ElementVisible $vis.Box $false
+        }
+
+        # Name
+        if ($script:showNames) {
+            $nm = Ensure-Name $vis
+            Set-ElementVisible $nm $true
+
+            $nm.Text = $ent.Name
+            $nm.FontSize = [math]::Max(8.0, [math]::Min(16.0, $boxH * 0.12))
+
+            $nameWidth = 0
+            try {
+                if ($nm.ActualWidth -gt 0) {
+                    $nameWidth = $nm.ActualWidth
+                }
+            } catch { }
+
+            if ($nameWidth -le 0) {
+                $nameWidth = $ent.Name.Length * ($nm.FontSize * 0.62)
+            }
+
+            $nameY = $topY - ($nm.FontSize + 3.0)
+
+            [System.Windows.Controls.Canvas]::SetLeft($nm, $rootSp[0] - $nameWidth / 2.0)
+            [System.Windows.Controls.Canvas]::SetTop($nm, $nameY)
+        } else {
+            Set-ElementVisible $vis.Name $false
+        }
+
+        # Health bar
+        if ($script:showHealth -and $ent.HasHealth) {
+            $barH = $boxH
+            $barW = [math]::Max(2.0, $boxW * 0.08)
+            $barX = $boxX - $barW - 3.0
+            $barY = $topY
+
+            $max = [single]$ent.MaxHealth
+            if ($max -le 0) { $max = 100.0 }
+
+            $hp = [single]$ent.Health
+            if ($hp -lt 0) { $hp = 0.0 }
+            if ($hp -gt $max) { $max = $hp }
+
+            $pct = $hp / $max
+            if ($pct -lt 0) { $pct = 0 }
+            if ($pct -gt 1) { $pct = 1 }
+
+            $fillH = [math]::Max(0.0, $barH * $pct)
+
+            $bg = Ensure-HealthBg $vis
+            $fill = Ensure-HealthFill $vis
+
+            Set-ElementVisible $bg $true
+            Set-ElementVisible $fill $true
+
+            $bg.Width = $barW
+            $bg.Height = $barH
+            [System.Windows.Controls.Canvas]::SetLeft($bg, $barX)
+            [System.Windows.Controls.Canvas]::SetTop($bg, $barY)
+
+            $fill.Width = $barW
+            $fill.Height = $fillH
+            [System.Windows.Controls.Canvas]::SetLeft($fill, $barX)
+            [System.Windows.Controls.Canvas]::SetTop($fill, $barY + $barH - $fillH)
+
+            if ($pct -gt 0.5) {
+                $fill.Fill = $script:brushGreen
+            } elseif ($pct -gt 0.25) {
+                $fill.Fill = $script:brushYellow
+            } else {
+                $fill.Fill = $script:brushRed
+            }
+        } else {
+            Set-ElementVisible $vis.HealthBg $false
+            Set-ElementVisible $vis.HealthFill $false
+        }
     }
-    $script:overlayControl.InvalidateVisual()
+
+    foreach ($n in @($script:playerVisuals.Keys)) {
+        if (-not $active.ContainsKey($n)) {
+            Remove-PlayerVisual $script:playerVisuals[$n]
+            $script:playerVisuals.Remove($n)
+        }
+    }
+
+    $script:canvas.InvalidateVisual()
 }
 
-$connection = $null; $game = $null; $cache = $null; $gameAnnounced = $false
-$lastSlow = [datetime]::MinValue; $started = Get-Date; $process = $null; $exitKeySince = $null; $slowPollMs = 100
+$connection = $null
+$game = $null
+$cache = $null
+$gameAnnounced = $false
 
-Write-Host ("[*] watching {0} (hold ] {1}ms to exit | INSERT for GUI)" -f $ProcessName, $ExitHoldMs) -ForegroundColor Cyan
+$lastSample = $null
+$lastConsole = [datetime]::MinValue
+$lastSlow = [datetime]::MinValue
+
+$started = Get-Date
+$process = $null
+$exitKeySince = $null
+
+# Faster player cache rebuild for dead/alive updates.
+$slowPollMs = 100
+
+Write-Log ("[*] watching {0} (hold ] {1}ms to exit | INSERT for GUI)" -f $ProcessName, $ExitHoldMs) 'Cyan'
 
 while ($true) {
-    if ($Seconds -gt 0 -and ((Get-Date) - $started).TotalSeconds -ge $Seconds) { break }
+    if ($Seconds -gt 0 -and ((Get-Date) - $started).TotalSeconds -ge $Seconds) {
+        break
+    }
+
     $now = Get-Date
 
-    # Exit key
+    # ---- EXIT KEY ----
     if (([Win32Helper]::GetAsyncKeyState([Win32Helper]::VK_OEM_6) -band 0x8000) -ne 0) {
-        if ($null -eq $exitKeySince) { $exitKeySince = $now }
-        elseif (($now - $exitKeySince).TotalMilliseconds -ge $ExitHoldMs) { break }
-    } else { $exitKeySince = $null }
+        if ($null -eq $exitKeySince) {
+            $exitKeySince = $now
+        } elseif (($now - $exitKeySince).TotalMilliseconds -ge $ExitHoldMs) {
+            Write-Log '[*] exit hotkey held - shutting down' 'Cyan'
+            break
+        }
+    } else {
+        $exitKeySince = $null
+    }
 
-    # Menu toggle
+    # ---- MENU TOGGLE: INSERT ----
     $isInsertDown = ([Win32Helper]::GetAsyncKeyState([Win32Helper]::VK_INSERT) -band 0x8000) -ne 0
+
     if ($isInsertDown -and -not $script:insertWasPressed) {
         $script:guiVisible = -not $script:guiVisible
+
         if ($script:guiVisible) {
-            if (-not $script:menuWindow) { Initialize-ClickGUI }
-            if ($script:menuWindow) { $script:menuWindow.Show() }
+            if (-not $script:menuWindow) {
+                Initialize-ClickGUI
+            }
+
+            if ($script:menuWindow) {
+                $script:menuWindow.Show()
+
+                try {
+                    $helper = New-Object System.Windows.Interop.WindowInteropHelper($script:menuWindow)
+                    $hwnd = $helper.Handle
+
+                    if ($hwnd -ne [IntPtr]::Zero) {
+                        Set-WindowNoAltTab -Hwnd $hwnd
+                        Set-WindowExcludedFromCapture -Hwnd $hwnd
+                    }
+                } catch { }
+            }
         } else {
-            if ($script:menuWindow) { $script:menuWindow.Hide() }
-            if ($process -and $process.MainWindowHandle -ne [IntPtr]::Zero) { try { [void][Win32Helper]::SetForegroundWindow($process.MainWindowHandle) } catch { } }
+            if ($script:menuWindow) {
+                $script:menuWindow.Hide()
+            }
+
+            # Try to give focus back to Roblox when the menu is closed.
+            if ($process -and $process.MainWindowHandle -ne [IntPtr]::Zero) {
+                try {
+                    [void][Win32Helper]::SetForegroundWindow($process.MainWindowHandle)
+                } catch { }
+            }
         }
     }
+
     $script:insertWasPressed = $isInsertDown
 
-    # Slow poll
+    # ---- SLOW POLL: process/game state ----
     if (($now - $lastSlow).TotalMilliseconds -ge $slowPollMs) {
         $lastSlow = $now
+
         if (-not $process -or $process.HasExited) {
-            $process = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
-            if (-not $process) { $process = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Select-Object -First 1 }
+            $process = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue |
+                Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } |
+                Select-Object -First 1
+
+            if (-not $process) {
+                $process = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue |
+                    Select-Object -First 1
+            }
         }
+
         if (-not $process) {
-            if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle); $connection = $null; $game = $null; $cache = $null; $gameAnnounced = $false }
-            if ($script:overlayInitialized -and $script:window) { try { $script:window.Hide() } catch { } }
-            Clear-AllVisuals
+            if ($connection) {
+                [void][RbxMem.Mem]::CloseHandle($connection.Handle)
+                $connection = $null
+                $game = $null
+                $cache = $null
+                $gameAnnounced = $false
+            }
+
+            if ($script:overlayInitialized -and $script:window) {
+                try { $script:window.Hide() } catch { }
+            }
         } else {
             try {
                 if (-not $connection -or $connection.Pid -ne $process.Id) {
-                    if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
-                    $connection = $null; $game = $null; $cache = $null; $gameAnnounced = $false
+                    if ($connection) {
+                        [void][RbxMem.Mem]::CloseHandle($connection.Handle)
+                    }
+
+                    $connection = $null
+                    $game = $null
+                    $cache = $null
+                    $gameAnnounced = $false
+
                     $connection = Connect-Roblox -Process $process
-                    if (-not $NoOverlay) { Initialize-Overlay -Process $process }
+
+                    if (-not $NoOverlay) {
+                        Initialize-Overlay -Process $process
+                    }
                 }
-                if (-not (Test-Game -Connection $connection -Game $game)) { $game = Resolve-Game -Connection $connection; $gameAnnounced = $false; $cache = $null }
-                if ($game) { if (-not $gameAnnounced) { $gameAnnounced = $true }; $cache = Rebuild-PlayerCache -Connection $connection -Game $game }
-                if (-not $NoOverlay -and $script:overlayInitialized -and $script:window) { try { $script:window.Show() } catch { } }
+
+                if (-not (Test-Game -Connection $connection -Game $game)) {
+                    $game = Resolve-Game -Connection $connection
+                    $gameAnnounced = $false
+                    $cache = $null
+                }
+
+                if ($game) {
+                    if (-not $gameAnnounced) {
+                        Write-Host ("[+] in game as {0} (place {1})" -f $game.LocalName, $game.PlaceId) -ForegroundColor Green
+                        $gameAnnounced = $true
+                    }
+
+                    $cache = Rebuild-PlayerCache -Connection $connection -Game $game
+                    $playerCount = $cache.Count
+                }
+
+                if (-not $NoOverlay -and $script:overlayInitialized -and $script:window) {
+                    try { $script:window.Show() } catch { }
+                }
             } catch {
-                if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
-                $connection = $null; $game = $null; $cache = $null; $gameAnnounced = $false
+                Write-Host ("[!] {0}" -f $_.Exception.Message) -ForegroundColor Red
+
+                if ($connection) {
+                    [void][RbxMem.Mem]::CloseHandle($connection.Handle)
+                }
+
+                $connection = $null
+                $game = $null
+                $cache = $null
+                $gameAnnounced = $false
             }
         }
+
+        try {
+            if (($now - $lastConsole).TotalMilliseconds -ge $IntervalMs) {
+                if ($process) {
+                    $cpu = ($process | Measure-Object -Property CPU -Sum).Sum
+
+                    if ($null -ne $lastSample -and $lastSample.Pid -eq $process.Id) {
+                        $el = ($now - $lastSample.Time).TotalSeconds
+
+                        if ($el -gt 0) {
+                            $pc = ($cpu - $lastSample.Cpu) / $el * 100 / [Environment]::ProcessorCount
+                            $pt = if ($null -ne $playerCount) { [string]$playerCount } else { '-' }
+
+                            Write-Host ("{0:HH:mm:ss}   CPU {1,6:N1}%   |   players: {2}" -f $now, $pc, $pt)
+                        }
+                    }
+
+                    $lastSample = [pscustomobject]@{
+                        Cpu = $cpu
+                        Time = $now
+                        Pid = $process.Id
+                    }
+                }
+
+                $lastConsole = $now
+            }
+        } catch { }
     }
 
+    # ---- OVERLAY UPDATE ----
     if (-not $NoOverlay -and $connection -and $cache -and $script:overlayInitialized) {
-        try { Update-Overlay -Connection $connection -Cache $cache } catch { }
+        try {
+            Update-Overlay -Connection $connection -Cache $cache
+        } catch { }
     }
 
-    $dispatcher = $null
-    if ($script:overlayInitialized -and $script:window) { $dispatcher = $script:window.Dispatcher }
-    elseif ($script:guiVisible -and $script:menuWindow) { $dispatcher = $script:menuWindow.Dispatcher }
-    if ($dispatcher) {
-        $priority = if ($script:guiVisible -and $script:menuWindow) { [System.Windows.Threading.DispatcherPriority]::Input } else { [System.Windows.Threading.DispatcherPriority]::Render }
-        try { [void]$dispatcher.Invoke([Action]{}, $priority) } catch { }
+    # Keep WPF responsive.
+    if ($script:overlayInitialized -and $script:window) {
+        try {
+            $script:window.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
+        } catch { }
     }
+
+    if ($script:guiVisible -and $script:menuWindow) {
+        try {
+            $script:menuWindow.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Input)
+        } catch { }
+    }
+
     Start-Sleep -Milliseconds 1
 }
 
-if ($connection) { [void][RbxMem.Mem]::CloseHandle($connection.Handle) }
-if ($script:window) { $script:window.Close() }
+if ($connection) {
+    [void][RbxMem.Mem]::CloseHandle($connection.Handle)
+}
+
+if ($script:window) {
+    $script:window.Close()
+}
+
+Write-Log ("[*] stopped after {0:N0}s" -f ((Get-Date) - $started).TotalSeconds) 'Cyan'
+
 Invoke-Cleanup
