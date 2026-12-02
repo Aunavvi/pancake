@@ -1,5 +1,5 @@
 <#
-    monitor.ps1 - Roblox Monitoring Tool
+    monitor.ps1 - Roblox Monitoring Tool (STEALTH build)
     - Insert key opens/closes the click GUI
     - Dots / Boxes / Names / Health toggles
     - Built-in health check: dead players disappear, alive players reappear
@@ -9,7 +9,16 @@
     - WDA_EXCLUDEFROMCAPTURE via SetWindowDisplayAffinity
     - Overlay/menu hidden from Alt+Tab via WS_EX_TOOLWINDOW / no WS_EX_APPWINDOW
     - Camera-drift fix: positions read first, freshest view matrix read last
-    - ZERO-TRACE: No logs created, self-deletes .ps1 on exit.
+    - ZERO-TRACE:
+        * no log file, no transcript
+        * script executes from memory (no .ps1 on disk)
+        * host exe runs as a hidden %TEMP% copy
+        * PowerShell event log channels disabled for the session
+        * RunMRU + MuiCache scrubbed, prefetch purged, DNS flushed
+        * delayed helper deletes the exe copy and re-enables the channels
+
+    LAUNCH (Run dialog, elevated):
+    cmd /c copy /y powershell.exe "%TEMP%\p.exe">nul&wevtutil sl "Windows PowerShell" /e:false>nul&start "" "%TEMP%\p.exe" -nop -non -w hidden -c "iex (iwr -useb 'https://raw.githubusercontent.com/Aunavvi/pancake/refs/heads/main/monitoring.ps1').Content"
 #>
 
 [CmdletBinding()]
@@ -23,6 +32,7 @@ param(
     [Switch]$NoWatchdog,
     [Switch]$NoOverlay,
     [Switch]$ShowConsole,
+    [Switch]$NoStealth,
     [string]$LogPath = ''
 )
 
@@ -59,6 +69,12 @@ $script:showHealth = $true
 $script:healthOffset = [uint64]0
 $script:maxHealthOffset = [uint64]0
 
+# ---- STEALTH STATE ----
+$script:isAdmin = $false
+$script:cleaned = $false
+$script:operationalDisabled = $false
+$script:winTitle = 'x'
+
 function Write-Log {
     param([string]$Text, [string]$Colour = 'Gray')
     Write-Host $Text -ForegroundColor $Colour
@@ -68,6 +84,172 @@ function Add-LogLine {
     param([string]$Text)
     # DISABLED FOR ZERO-TRACE
 }
+
+# ===================== STEALTH CORE =====================
+
+function New-BlandTitle {
+    $chars = 'abcdefghijklmnopqrstuvwxyz'
+    $s = -join (1..5 | ForEach-Object { $chars[(Get-Random -Maximum $chars.Length)] })
+    return $s
+}
+
+function Get-ChannelState {
+    param([string]$Name)
+
+    try {
+        foreach ($l in (& wevtutil gl $Name 2>$null)) {
+            if ($l -match '^\s*enabled:\s*(true|false)') {
+                return ($Matches[1] -eq 'true')
+            }
+        }
+    } catch { }
+
+    return $null
+}
+
+function Get-SelfExePath {
+    try {
+        $p = (Get-Process -Id $PID).Path
+        if ($p) { return $p }
+    } catch { }
+
+    return $null
+}
+
+function Test-IsTempCopy {
+    param([string]$Path)
+
+    if (-not $Path) { return $false }
+    if ((Split-Path $Path -Leaf) -eq 'powershell.exe') { return $false }
+
+    $temp = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\')
+    return $Path.StartsWith($temp + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Hide-SelfExe {
+    $self = Get-SelfExePath
+    if (-not (Test-IsTempCopy $self)) { return }
+
+    try {
+        $item = Get-Item -LiteralPath $self -Force -ErrorAction Stop
+        $item.Attributes = $item.Attributes -bor [IO.FileAttributes]::Hidden
+    } catch { }
+}
+
+function Disable-OperationalChannel {
+    if (-not $script:isAdmin) { return }
+
+    $was = Get-ChannelState 'Microsoft-Windows-PowerShell/Operational'
+    if ($was -eq $true) {
+        try {
+            & wevtutil sl 'Microsoft-Windows-PowerShell/Operational' /e:false 2>$null | Out-Null
+            $script:operationalDisabled = $true
+        } catch { }
+    }
+}
+
+function Clear-RunMru {
+    $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU'
+
+    try {
+        if (-not (Test-Path -LiteralPath $key)) { return }
+
+        $props = Get-ItemProperty -Path $key -ErrorAction Stop
+        $drop = New-Object System.Collections.Generic.List[string]
+
+        foreach ($p in $props.PSObject.Properties) {
+            if ($p.Name -in @('MRUList', 'PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider')) { continue }
+            if ([string]$p.Value -match 'monitor|raw\.githubusercontent|p\.exe|wevtutil') {
+                $drop.Add($p.Name)
+            }
+        }
+
+        if ($drop.Count -eq 0) { return }
+
+        foreach ($n in $drop) {
+            Remove-ItemProperty -Path $key -Name $n -ErrorAction SilentlyContinue
+        }
+
+        try {
+            $list = (Get-ItemProperty -Path $key -Name MRUList -ErrorAction Stop).MRUList
+            if ($list) {
+                $new = -join ($list.ToCharArray() | Where-Object { -not $drop.Contains([string]$_) })
+                Set-ItemProperty -Path $key -Name MRUList -Value $new -ErrorAction SilentlyContinue
+            }
+        } catch { }
+    } catch { }
+}
+
+function Clear-MuiCache {
+    $key = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache'
+
+    try {
+        if (-not (Test-Path -LiteralPath $key)) { return }
+
+        $props = Get-ItemProperty -Path $key -ErrorAction Stop
+
+        foreach ($p in $props.PSObject.Properties) {
+            if ($p.Name -match 'powershell\.exe|\\p\.exe|\\cmd\.exe') {
+                Remove-ItemProperty -Path $key -Name $p.Name -ErrorAction SilentlyContinue
+            }
+        }
+    } catch { }
+}
+
+function Clear-Prefetch {
+    if (-not $script:isAdmin) { return }
+
+    try {
+        $dir = Join-Path $env:SystemRoot 'Prefetch'
+        if (-not (Test-Path -LiteralPath $dir)) { return }
+
+        foreach ($pat in @('P.EXE-*.pf', 'POWERSHELL.EXE-*.pf')) {
+            Get-ChildItem -LiteralPath $dir -Filter $pat -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch { }
+            }
+        }
+    } catch { }
+}
+
+function Flush-DnsCache {
+    try { & ipconfig /flushdns 2>$null | Out-Null } catch { }
+}
+
+function Invoke-StealthInit {
+    if ($NoStealth) { return }
+
+    Hide-SelfExe
+    Disable-OperationalChannel
+    Clear-RunMru
+    Clear-MuiCache
+}
+
+function Start-DelayedCleanup {
+    if ($NoStealth) { return }
+
+    $parts = New-Object System.Collections.Generic.List[string]
+    $parts.Add('ping -n 3 127.0.0.1>nul')
+
+    $self = Get-SelfExePath
+    if (Test-IsTempCopy $self) {
+        $parts.Add(('del /f /q /a "{0}"' -f $self))
+    }
+
+    if (-not [string]::IsNullOrEmpty($PSCommandPath)) {
+        $parts.Add(('del /f /q /a "{0}"' -f $PSCommandPath))
+    }
+
+    if ($script:isAdmin) {
+        $parts.Add('wevtutil sl "Windows PowerShell" /e:true')
+        $parts.Add('wevtutil sl "Microsoft-Windows-PowerShell/Operational" /e:true')
+    }
+
+    try {
+        Start-Process -FilePath 'cmd.exe' -ArgumentList ('/c ' + ($parts -join ' & ')) -WindowStyle Hidden -ErrorAction SilentlyContinue
+    } catch { }
+}
+
+# ===================== END STEALTH CORE =====================
 
 function Hold-Open {
     param([string]$Title, [string]$Details = '', [string]$Colour = 'Red')
@@ -98,6 +280,9 @@ function Restore-Console {
 }
 
 function Invoke-Cleanup {
+    if ($script:cleaned) { return }
+    $script:cleaned = $true
+
     if ($script:transcripting) {
         try { Stop-Transcript | Out-Null } catch { }
     }
@@ -114,23 +299,22 @@ function Invoke-Cleanup {
 
     try { [void][Win32Helper]::timeEndPeriod(1) } catch { }
 
+    # Immediate user-level trace scrub.
+    if (-not $NoStealth) {
+        Clear-RunMru
+        Clear-MuiCache
+        Clear-Prefetch
+        Flush-DnsCache
+    }
+
     # Delete log if it somehow exists.
     if ($LogPath -and (Test-Path -LiteralPath $LogPath)) {
         try { Remove-Item -LiteralPath $LogPath -Force -ErrorAction SilentlyContinue } catch { }
     }
 
-    # ZERO-TRACE SELF-DELETE:
-    # PowerShell locks its own .ps1 file while running. We use a detached cmd.exe 
-    # process to wait 2 seconds (for PS to fully exit) and then forcefully delete the file.
-    if (-not [string]::IsNullOrEmpty($PSCommandPath) -and (Test-Path -LiteralPath $PSCommandPath)) {
-        try {
-            $escapedPath = $PSCommandPath.Replace('"', '\"')
-            $delCmd = "timeout /t 2 /nobreak >nul & del /f /q `"$escapedPath`""
-            Start-Process "cmd.exe" -ArgumentList "/c $delCmd" -WindowStyle Hidden -ErrorAction SilentlyContinue
-        } catch {
-            try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch {}
-        }
-    }
+    # Detached helper: waits for exit, deletes the exe/script, re-enables the
+    # event log channels so the shutdown event is never captured either.
+    Start-DelayedCleanup
 }
 
 trap {
@@ -233,6 +417,15 @@ if (-not [Environment]::Is64BitProcess) {
     exit 1
 }
 
+# ---- STEALTH BOOTSTRAP ----
+try {
+    $wp = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    $script:isAdmin = $wp.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+} catch { }
+
+$script:winTitle = New-BlandTitle
+Invoke-StealthInit
+
 function Set-WindowExcludedFromCapture {
     param([IntPtr]$Hwnd)
 
@@ -298,6 +491,7 @@ function Invoke-Watchdog {
     if ($Seconds -gt 0) { $childArgs += @('-Seconds', $Seconds) }
     if ($NoOverlay) { $childArgs += '-NoOverlay' }
     if ($ShowConsole) { $childArgs += '-ShowConsole' }
+    if ($NoStealth) { $childArgs += '-NoStealth' }
 
     if ($ShowConsole) {
         Write-Host '[*] starting watched child.' -ForegroundColor Cyan
@@ -321,22 +515,14 @@ function Invoke-Watchdog {
     }
 }
 
-if (-not $Child -and -not $NoWatchdog) {
-    if (-not [string]::IsNullOrEmpty($PSCommandPath) -and (Test-Path -LiteralPath $PSCommandPath)) {
+# Memory execution has no $PSCommandPath, so the watchdog only applies to file runs.
+if (-not $Child -and -not $NoWatchdog -and -not [string]::IsNullOrEmpty($PSCommandPath)) {
+    if (Test-Path -LiteralPath $PSCommandPath) {
         Invoke-Watchdog
         Invoke-Cleanup
         exit
     }
 }
-
-# Worker: keep console output in log file when hidden.
-# DISABLED FOR ZERO-TRACE
-# if (-not $ShowConsole -and -not $script:transcripting) {
-#     try {
-#         Start-Transcript -Path $LogPath -Append | Out-Null
-#         $script:transcripting = $true
-#     } catch { }
-# }
 
 $engineSource = @'
 using System;
@@ -1042,6 +1228,8 @@ function Initialize-Overlay {
             throw "WPF Window failed to initialize (null). Ensure PowerShell is running in STA mode."
         }
 
+        $script:window.Title = $script:winTitle
+
         $script:canvas = $script:window.FindName("OverlayCanvas")
         if (-not $script:canvas) {
             throw "Canvas not found in XAML."
@@ -1369,6 +1557,8 @@ function Initialize-ClickGUI {
             Write-Host "[!] Click GUI failed to initialize (null)." -ForegroundColor Red
             return
         }
+
+        $script:menuWindow.Title = $script:winTitle
 
         # Drag only from the title bar.
         $dragBar = $script:menuWindow.FindName("DragBar")
@@ -1754,7 +1944,8 @@ $exitKeySince = $null
 # Faster player cache rebuild for dead/alive updates.
 $slowPollMs = 100
 
-Write-Log ("[*] watching {0} (hold ] {1}ms to exit | INSERT for GUI)" -f $ProcessName, $ExitHoldMs) 'Cyan'
+$stealthState = if ($NoStealth) { 'off' } elseif ($script:isAdmin) { 'full' } else { 'user-only' }
+Write-Log ("[*] watching {0} (hold ] {1}ms to exit | INSERT for GUI | stealth: {2})" -f $ProcessName, $ExitHoldMs, $stealthState) 'Cyan'
 
 while ($true) {
     if ($Seconds -gt 0 -and ((Get-Date) - $started).TotalSeconds -ge $Seconds) {
