@@ -12,13 +12,11 @@
     - ZERO-TRACE:
         * no log file, no transcript
         * script executes from memory (no .ps1 on disk)
-        * host exe runs as a hidden %TEMP% copy
+        * host exe runs as a hidden copy in a legitimate Microsoft folder
+        * URL never appears in the process command line (env var indirection)
         * event log channels disabled + wiped for the session (needs admin)
-        * RunMRU + MuiCache scrubbed, prefetch purged, DNS flushed
-        * delayed helper deletes the exe copy and restores the channels
-
-    LAUNCH (Run dialog). Ctrl+Shift+Enter for full log suppression:
-    cmd/c del/f/a "%TEMP%\p.exe"&copy/y %windir%\System32\WindowsPowerShell\v1.0\powershell.exe "%TEMP%\p.exe"&start "" "%TEMP%\p.exe" -WindowStyle hidden -c "iex(iwr -useb 'https://raw.githubusercontent.com/Aunavvi/pancake/refs/heads/main/monitoring.ps1').Content"
+        * prefetch + DNS scrubbed on a timer WHILE running, not just on exit
+        * RunMRU + MuiCache scrubbed, delayed helper deletes the copy
 #>
 
 [CmdletBinding()]
@@ -72,8 +70,9 @@ $script:maxHealthOffset = [uint64]0
 # ---- STEALTH STATE ----
 $script:isAdmin = $false
 $script:cleaned = $false
-$script:winTitle = 'x'
+$script:winTitle = ''
 $script:disabledChannels = New-Object System.Collections.Generic.List[string]
+$script:ownPath = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\PowerShell\powershell.exe'
 
 function Write-Log {
     param([string]$Text, [string]$Colour = 'Gray')
@@ -86,12 +85,6 @@ function Add-LogLine {
 }
 
 # ===================== STEALTH CORE =====================
-
-function New-BlandTitle {
-    $chars = 'abcdefghijklmnopqrstuvwxyz'
-    $s = -join (1..5 | ForEach-Object { $chars[(Get-Random -Maximum $chars.Length)] })
-    return $s
-}
 
 function Get-ChannelState {
     param([string]$Name)
@@ -116,19 +109,16 @@ function Get-SelfExePath {
     return $null
 }
 
-function Test-IsTempCopy {
+function Test-IsOwnCopy {
     param([string]$Path)
 
     if (-not $Path) { return $false }
-    if ((Split-Path $Path -Leaf) -eq 'powershell.exe') { return $false }
-
-    $temp = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\')
-    return $Path.StartsWith($temp + '\', [StringComparison]::OrdinalIgnoreCase)
+    return ($Path -ieq $script:ownPath)
 }
 
 function Hide-SelfExe {
     $self = Get-SelfExePath
-    if (-not (Test-IsTempCopy $self)) { return }
+    if (-not (Test-IsOwnCopy $self)) { return }
 
     try {
         $item = Get-Item -LiteralPath $self -Force -ErrorAction Stop
@@ -161,7 +151,7 @@ function Clear-RunMru {
 
         foreach ($p in $props.PSObject.Properties) {
             if ($p.Name -in @('MRUList', 'PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider')) { continue }
-            if ([string]$p.Value -match 'monitor|raw\.githubusercontent|p\.exe|wevtutil') {
+            if ([string]$p.Value -match 'monitor|raw\.githubusercontent|powershell|wevtutil|copy/y|^cmd\\1$') {
                 $drop.Add($p.Name)
             }
         }
@@ -191,7 +181,7 @@ function Clear-MuiCache {
         $props = Get-ItemProperty -Path $key -ErrorAction Stop
 
         foreach ($p in $props.PSObject.Properties) {
-            if ($p.Name -match 'powershell\.exe|\\p\.exe|\\cmd\.exe') {
+            if ($p.Name -match 'powershell\.exe|cmd\.exe') {
                 Remove-ItemProperty -Path $key -Name $p.Name -ErrorAction SilentlyContinue
             }
         }
@@ -205,7 +195,7 @@ function Clear-Prefetch {
         $dir = Join-Path $env:SystemRoot 'Prefetch'
         if (-not (Test-Path -LiteralPath $dir)) { return }
 
-        foreach ($pat in @('P.EXE-*.pf', 'POWERSHELL.EXE-*.pf')) {
+        foreach ($pat in @('POWERSHELL.EXE-*.pf', 'CSC.EXE-*.pf')) {
             Get-ChildItem -LiteralPath $dir -Filter $pat -Force -ErrorAction SilentlyContinue | ForEach-Object {
                 try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch { }
             }
@@ -214,6 +204,7 @@ function Clear-Prefetch {
 }
 
 function Flush-DnsCache {
+    try { Clear-DnsClientCache -ErrorAction Stop; return } catch { }
     try { & ipconfig /flushdns 2>$null | Out-Null } catch { }
 }
 
@@ -224,6 +215,7 @@ function Invoke-StealthInit {
     Disable-LogChannels
     Clear-RunMru
     Clear-MuiCache
+    Flush-DnsCache
 }
 
 function Start-DelayedCleanup {
@@ -233,7 +225,7 @@ function Start-DelayedCleanup {
     $parts.Add('ping -n 3 127.0.0.1>nul')
 
     $self = Get-SelfExePath
-    if (Test-IsTempCopy $self) {
+    if (Test-IsOwnCopy $self) {
         $parts.Add(('del /f /q /a "{0}"' -f $self))
     }
 
@@ -320,8 +312,8 @@ function Invoke-Cleanup {
         try { Remove-Item -LiteralPath $LogPath -Force -ErrorAction SilentlyContinue } catch { }
     }
 
-    # Detached helper: waits for exit, deletes the exe/script, wipes and restores
-    # the event log channels so even the shutdown event is never captured.
+    # Detached helper: waits for exit, deletes the copy, wipes and restores the
+    # event log channels so even the shutdown event is never captured.
     Start-DelayedCleanup
 }
 
@@ -431,7 +423,6 @@ try {
     $script:isAdmin = $wp.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 } catch { }
 
-$script:winTitle = New-BlandTitle
 Invoke-StealthInit
 
 function Set-WindowExcludedFromCapture {
@@ -986,6 +977,9 @@ function Connect-Roblox {
 
     $o = Resolve-Offsets
     Set-Offsets -Table $o
+
+    # Drop the DNS entry for the offsets host now that it is resolved.
+    Flush-DnsCache
 
     $missing = @(Get-MissingOffsets)
     if ($missing.Count -gt 0) {
@@ -1944,6 +1938,7 @@ $gameAnnounced = $false
 $lastSample = $null
 $lastConsole = [datetime]::MinValue
 $lastSlow = [datetime]::MinValue
+$lastStealth = [datetime]::MinValue
 
 $started = Get-Date
 $process = $null
@@ -1951,6 +1946,9 @@ $exitKeySince = $null
 
 # Faster player cache rebuild for dead/alive updates.
 $slowPollMs = 100
+
+# Interval for the live trace scrub while the session is running.
+$stealthTickMs = 15000
 
 $stealthState = if ($NoStealth) { 'off' } elseif ($script:isAdmin) { 'full' } else { 'user-only' }
 Write-Log ("[*] watching {0} (hold ] {1}ms to exit | INSERT for GUI | stealth: {2})" -f $ProcessName, $ExitHoldMs, $stealthState) 'Cyan'
@@ -1961,6 +1959,14 @@ while ($true) {
     }
 
     $now = Get-Date
+
+    # ---- LIVE TRACE SCRUB (runs during the session, not just on exit) ----
+    if (-not $NoStealth -and ($now - $lastStealth).TotalMilliseconds -ge $stealthTickMs) {
+        $lastStealth = $now
+
+        try { Clear-Prefetch } catch { }
+        try { Flush-DnsCache } catch { }
+    }
 
     # ---- EXIT KEY ----
     if (([Win32Helper]::GetAsyncKeyState([Win32Helper]::VK_OEM_6) -band 0x8000) -ne 0) {
