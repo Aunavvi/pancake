@@ -13,12 +13,12 @@
         * no log file, no transcript
         * script executes from memory (no .ps1 on disk)
         * host exe runs as a hidden %TEMP% copy
-        * PowerShell event log channels disabled for the session
+        * event log channels disabled + wiped for the session (needs admin)
         * RunMRU + MuiCache scrubbed, prefetch purged, DNS flushed
-        * delayed helper deletes the exe copy and re-enables the channels
+        * delayed helper deletes the exe copy and restores the channels
 
-    LAUNCH (Run dialog, elevated):
-    cmd /c copy /y powershell.exe "%TEMP%\p.exe">nul&wevtutil sl "Windows PowerShell" /e:false>nul&start "" "%TEMP%\p.exe" -nop -non -w hidden -c "iex (iwr -useb 'https://raw.githubusercontent.com/Aunavvi/pancake/refs/heads/main/monitoring.ps1').Content"
+    LAUNCH (Run dialog). Ctrl+Shift+Enter for full log suppression:
+    cmd/c del/f/a "%TEMP%\p.exe"&copy/y %windir%\System32\WindowsPowerShell\v1.0\powershell.exe "%TEMP%\p.exe"&start "" "%TEMP%\p.exe" -WindowStyle hidden -c "iex(iwr -useb 'https://raw.githubusercontent.com/Aunavvi/pancake/refs/heads/main/monitoring.ps1').Content"
 #>
 
 [CmdletBinding()]
@@ -72,8 +72,8 @@ $script:maxHealthOffset = [uint64]0
 # ---- STEALTH STATE ----
 $script:isAdmin = $false
 $script:cleaned = $false
-$script:operationalDisabled = $false
 $script:winTitle = 'x'
+$script:disabledChannels = New-Object System.Collections.Generic.List[string]
 
 function Write-Log {
     param([string]$Text, [string]$Colour = 'Gray')
@@ -136,15 +136,17 @@ function Hide-SelfExe {
     } catch { }
 }
 
-function Disable-OperationalChannel {
+function Disable-LogChannels {
     if (-not $script:isAdmin) { return }
 
-    $was = Get-ChannelState 'Microsoft-Windows-PowerShell/Operational'
-    if ($was -eq $true) {
-        try {
-            & wevtutil sl 'Microsoft-Windows-PowerShell/Operational' /e:false 2>$null | Out-Null
-            $script:operationalDisabled = $true
-        } catch { }
+    foreach ($c in @('Windows PowerShell', 'Microsoft-Windows-PowerShell/Operational')) {
+        $was = Get-ChannelState $c
+        if ($was -eq $true) {
+            try {
+                & wevtutil sl $c /e:false 2>$null | Out-Null
+                $script:disabledChannels.Add($c)
+            } catch { }
+        }
     }
 }
 
@@ -219,7 +221,7 @@ function Invoke-StealthInit {
     if ($NoStealth) { return }
 
     Hide-SelfExe
-    Disable-OperationalChannel
+    Disable-LogChannels
     Clear-RunMru
     Clear-MuiCache
 }
@@ -240,6 +242,12 @@ function Start-DelayedCleanup {
     }
 
     if ($script:isAdmin) {
+        # Wipe only the channels this run silenced, then restore both. Restoring
+        # unconditionally also heals a channel left disabled by a killed run.
+        foreach ($c in $script:disabledChannels) {
+            $parts.Add(('wevtutil cl "{0}"' -f $c))
+        }
+
         $parts.Add('wevtutil sl "Windows PowerShell" /e:true')
         $parts.Add('wevtutil sl "Microsoft-Windows-PowerShell/Operational" /e:true')
     }
@@ -312,8 +320,8 @@ function Invoke-Cleanup {
         try { Remove-Item -LiteralPath $LogPath -Force -ErrorAction SilentlyContinue } catch { }
     }
 
-    # Detached helper: waits for exit, deletes the exe/script, re-enables the
-    # event log channels so the shutdown event is never captured either.
+    # Detached helper: waits for exit, deletes the exe/script, wipes and restores
+    # the event log channels so even the shutdown event is never captured.
     Start-DelayedCleanup
 }
 
