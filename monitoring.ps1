@@ -3,8 +3,8 @@
     - Insert key opens/closes the click GUI
     - Dots / Boxes / Names / Health toggles
     - Built-in health check: dead players disappear, alive players reappear
-    - Teleport fix: pointer chain + PlaceId revalidated every cycle, empty
-      results force a full re-resolve, health filter can no longer empty the list
+    - Teleport fix: pointer chain revalidated every cycle, empty results
+      force a full re-resolve, health filter can no longer empty the list
     - StringLength offset now actually applied, with 0x10 fallback
     - Debug line top-left: st / g / e / m / o / sl / why
 #>
@@ -484,7 +484,7 @@ namespace RbxMem
             return BitConverter.ToSingle(b, 0);
         }
 
-        private static string RawStdString(IntPtr h, ulong a, ulong lenOff) {
+        public static string ReadStd(IntPtr h, ulong a, ulong lenOff) {
             if (a == 0) return null;
 
             byte[] lb = new byte[4];
@@ -720,8 +720,6 @@ function Set-Offsets {
         $o[$k] = [uint64]$Table[$k]
     }
 
-    # Actually apply the string length offset, with the old hardcoded value kept
-    # as a fallback so a wrong entry degrades instead of killing every read.
     if ($Table.Contains('Misc.StringLength')) {
         [RbxMem.Rbx]::StringLengthOffset = [uint64]$Table['Misc.StringLength']
         [RbxMem.Rbx]::StringLengthOffsetAlt = 0x10
@@ -935,7 +933,6 @@ function Resolve-Game {
     }
 
     if ($cls -ne 'DataModel') {
-        # Class read can be flaky while the tree rebuilds; try Players anyway.
         $pl = [RbxMem.Rbx]::FindChildByClass($h, $dm, 'Players')
 
         if ($pl -eq 0) {
