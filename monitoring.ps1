@@ -89,7 +89,7 @@ function Test-IsOwnCopy {
     $dir = Split-Path $Path -Parent
     $leaf = Split-Path $Path -Leaf
 
-    return (($dir -ieq $script:ownDir) -and ($leaf -match '^p\d+\.exe$'))
+    return (($dir -ieq $script:ownDir) -and ($leaf -match '^p[a-z0-9]+\.exe$'))
 }
 
 function Hide-SelfExe {
@@ -161,7 +161,7 @@ function Clear-MuiCache {
         $props = Get-ItemProperty -Path $key -ErrorAction Stop
 
         foreach ($p in $props.PSObject.Properties) {
-            if ($p.Name -match 'powershell\.exe|cmd\.exe|\\p\d+\.exe') {
+            if ($p.Name -match 'powershell\.exe|cmd\.exe|\\p\d*[a-z]*\.exe') {
                 Remove-ItemProperty -Path $key -Name $p.Name -ErrorAction SilentlyContinue
             }
         }
@@ -176,7 +176,7 @@ function Clear-Prefetch {
         if (-not (Test-Path -LiteralPath $dir)) { return }
 
         Get-ChildItem -LiteralPath $dir -Filter '*.pf' -Force -ErrorAction SilentlyContinue | Where-Object {
-            ($_.Name -match '^P\d+\.EXE-') -or ($_.Name -like 'POWERSHELL.EXE-*') -or ($_.Name -like 'CSC.EXE-*')
+            ($_.Name -match '^P[A-Z0-9]*\.EXE-') -or ($_.Name -like 'POWERSHELL.EXE-*') -or ($_.Name -like 'CSC.EXE-*')
         } | ForEach-Object {
             try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch { }
         }
@@ -831,6 +831,7 @@ function Resolve-Game {
 
     if ($cls -ne 'DataModel') {
         $pl = [RbxMem.Rbx]::FindChildByClass($h, $dm, 'Players')
+        if ($pl -eq 0) { $pl = [RbxMem.Rbx]::FindChild($h, $dm, 'Players') }
 
         if ($pl -eq 0) {
             if ($null -eq $cls) { $cls = 'null' }
@@ -840,7 +841,26 @@ function Resolve-Game {
         }
     } else {
         $pl = [RbxMem.Rbx]::FindChildByClass($h, $dm, 'Players')
-        if ($pl -eq 0) { $script:why = ('nopl dm=0x{0:X}' -f $dm); return $null }
+        if ($pl -eq 0) { $pl = [RbxMem.Rbx]::FindChild($h, $dm, 'Players') }
+
+        if ($pl -eq 0) {
+            $cs = [RbxMem.Rbx]::OffsetOf('Instance.ChildrenStart')
+            $ce = [RbxMem.Rbx]::OffsetOf('Instance.ChildrenEnd')
+            $cont = [RbxMem.Mem]::U64($h, $dm + $cs)
+            $kids = [RbxMem.Rbx]::Children($h, $dm)
+
+            $sample = @()
+            foreach ($k in $kids) {
+                if ($sample.Count -ge 8) { break }
+                $c = [RbxMem.Rbx]::ReadClass($h, $k)
+                if ($null -eq $c) { $c = '?' }
+                if ($c.Length -gt 14) { $c = $c.Substring(0, 14) }
+                $sample += $c
+            }
+
+            $script:why = ('nopl fd=0x{0:X} dm=0x{1:X} cs=0x{2:X} ce=0x{3:X} cont=0x{4:X} kids={5} [{6}]' -f $fd, $dm, $cs, $ce, $cont, $kids.Count, ($sample -join '|'))
+            return $null
+        }
     }
 
     $lp = [RbxMem.Mem]::U64($h, $pl + [RbxMem.Rbx]::OffsetOf('Player.LocalPlayer'))
