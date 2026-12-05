@@ -407,6 +407,10 @@ namespace RbxMem
             return OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, pid);
         }
 
+        public static bool Heap(ulong a) {
+            return (a >= 0x10000 && a <= 0x7FFFFFFFFFFF);
+        }
+
         public static ulong U64(IntPtr h, ulong a) {
             byte[] b = new byte[8];
             IntPtr r;
@@ -464,6 +468,7 @@ namespace RbxMem
         public static Dictionary<string, ulong> Offsets = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
         public static ulong StringLengthOffset = 0x10;
         public static ulong StringLengthOffsetAlt = 0;
+        public static ulong ChildrenOffset = 0;
 
         public static ulong OffsetOf(string k) {
             ulong v;
@@ -514,15 +519,12 @@ namespace RbxMem
             return ReadStdString(h, cp, StringLengthOffset);
         }
 
-        public static List<ulong> Children(IntPtr h, ulong inst) {
+        public static List<ulong> Walk(IntPtr h, ulong cont, ulong endOff) {
             var list = new List<ulong>();
-            if (inst == 0) return list;
-
-            ulong cont = Mem.U64(h, inst + OffsetOf("Instance.ChildrenStart"));
             if (cont == 0) return list;
 
             ulong begin = Mem.U64(h, cont);
-            ulong end = Mem.U64(h, cont + OffsetOf("Instance.ChildrenEnd"));
+            ulong end = Mem.U64(h, cont + endOff);
 
             if (begin == 0 || end == 0 || end <= begin) return list;
 
@@ -537,6 +539,52 @@ namespace RbxMem
             return list;
         }
 
+        // Find the Instance -> children-vector offset by validating pointer pairs.
+        public static ulong DiscoverChildrenOffset(IntPtr h, ulong inst) {
+            for (ulong off = 0; off < 0x400; off += 8) {
+                ulong cont = Mem.U64(h, inst + off);
+                if (!Mem.Heap(cont)) continue;
+
+                ulong begin = Mem.U64(h, cont);
+                ulong end = Mem.U64(h, cont + 8);
+
+                if (!Mem.Heap(begin) || !Mem.Heap(end)) continue;
+                if (end <= begin) continue;
+
+                ulong count = (end - begin) / 0x10;
+                if (count > 500) continue;
+
+                ulong first = Mem.U64(h, begin);
+                if (!Mem.Heap(first)) continue;
+                if (ReadClass(h, first) == null) continue;
+
+                ChildrenOffset = off;
+                return off;
+            }
+
+            return 0;
+        }
+
+        public static List<ulong> Children(IntPtr h, ulong inst) {
+            if (inst == 0) return new List<ulong>();
+
+            if (ChildrenOffset != 0) {
+                var r0 = Walk(h, Mem.U64(h, inst + ChildrenOffset), 8);
+                if (r0.Count > 0) return r0;
+            }
+
+            ulong cs = OffsetOf("Instance.ChildrenStart");
+            if (cs != 0) {
+                var r1 = Walk(h, Mem.U64(h, inst + cs), OffsetOf("Instance.ChildrenEnd"));
+                if (r1.Count > 0) return r1;
+            }
+
+            ulong off = DiscoverChildrenOffset(h, inst);
+            if (off != 0) return Walk(h, Mem.U64(h, inst + off), 8);
+
+            return new List<ulong>();
+        }
+
         public static ulong FindChildByClass(IntPtr h, ulong inst, string cls) {
             foreach (ulong c in Children(h, inst)) {
                 if (string.Equals(ReadClass(h, c), cls, StringComparison.Ordinal)) return c;
@@ -548,6 +596,23 @@ namespace RbxMem
         public static ulong FindChild(IntPtr h, ulong inst, string name) {
             foreach (ulong c in Children(h, inst)) {
                 if (string.Equals(ReadName(h, c), name, StringComparison.Ordinal)) return c;
+            }
+
+            return 0;
+        }
+
+        // Scan a fake-DataModel's fields for a real DataModel that actually owns Players.
+        public static ulong ScanForDataModel(IntPtr h, ulong root) {
+            for (ulong off = 0; off < 0x800; off += 8) {
+                ulong cand = Mem.U64(h, root + off);
+                if (!Mem.Heap(cand)) continue;
+
+                if (!string.Equals(ReadClass(h, cand), "DataModel", StringComparison.Ordinal)) continue;
+                if (DiscoverChildrenOffset(h, cand) == 0) continue;
+
+                foreach (ulong k in Children(h, cand)) {
+                    if (string.Equals(ReadClass(h, k), "Players", StringComparison.Ordinal)) return cand;
+                }
             }
 
             return 0;
@@ -679,8 +744,6 @@ function Get-MissingOffsets {
     $req = @(
         'FakeDataModel.Pointer',
         'FakeDataModel.RealDataModel',
-        'Instance.ChildrenStart',
-        'Instance.ChildrenEnd',
         'Instance.ClassDescriptor',
         'Instance.ClassName',
         'Instance.NameContainer',
@@ -813,61 +876,57 @@ function Resolve-Game {
     $dmOff = [RbxMem.Rbx]::OffsetOf('FakeDataModel.RealDataModel')
 
     if ($fdOff -eq 0) { $script:why = 'noFdmOff'; return $null }
-    if ($dmOff -eq 0) { $script:why = 'noRdmOff'; return $null }
 
     $fd = [RbxMem.Mem]::U64($h, $base + $fdOff)
-    if ($fd -eq 0) { $script:why = ('fd0 base=0x{0:X} off=0x{1:X}' -f $base, $fdOff); return $null }
+    if ($fd -eq 0) { $script:why = 'fd0'; return $null }
 
-    $dm = [RbxMem.Mem]::U64($h, $fd + $dmOff)
-    if ($dm -eq 0) { $script:why = ('dm0 fd=0x{0:X}' -f $fd); return $null }
+    $dm = 0
 
-    $cls = [RbxMem.Rbx]::ReadClass($h, $dm)
-    $pl = 0
-
-    if ($cls -ne 'DataModel') {
-        Start-Sleep -Milliseconds 2
-        $cls = [RbxMem.Rbx]::ReadClass($h, $dm)
+    if ($dmOff -ne 0) {
+        $d = [RbxMem.Mem]::U64($h, $fd + $dmOff)
+        if ($d -ne 0) {
+            if ([RbxMem.Rbx]::ReadClass($h, $d) -eq 'DataModel') {
+                if ([RbxMem.Rbx]::DiscoverChildrenOffset($h, $d) -ne 0) { $dm = $d }
+            }
+        }
     }
 
-    if ($cls -ne 'DataModel') {
-        $pl = [RbxMem.Rbx]::FindChildByClass($h, $dm, 'Players')
-        if ($pl -eq 0) { $pl = [RbxMem.Rbx]::FindChild($h, $dm, 'Players') }
+    if ($dm -eq 0) { $dm = [RbxMem.Rbx]::ScanForDataModel($h, $fd) }
 
-        if ($pl -eq 0) {
-            if ($null -eq $cls) { $cls = 'null' }
-            if ($cls.Length -gt 20) { $cls = $cls.Substring(0, 20) }
-            $script:why = ('cls={0} fd=0x{1:X} dm=0x{2:X}' -f $cls, $fd, $dm)
-            return $null
+    if ($dm -eq 0) {
+        if ([RbxMem.Rbx]::ReadClass($h, $fd) -eq 'DataModel') {
+            if ([RbxMem.Rbx]::DiscoverChildrenOffset($h, $fd) -ne 0) { $dm = $fd }
         }
-    } else {
-        $pl = [RbxMem.Rbx]::FindChildByClass($h, $dm, 'Players')
-        if ($pl -eq 0) { $pl = [RbxMem.Rbx]::FindChild($h, $dm, 'Players') }
+    }
 
-        if ($pl -eq 0) {
-            $cs = [RbxMem.Rbx]::OffsetOf('Instance.ChildrenStart')
-            $ce = [RbxMem.Rbx]::OffsetOf('Instance.ChildrenEnd')
-            $cont = [RbxMem.Mem]::U64($h, $dm + $cs)
-            $kids = [RbxMem.Rbx]::Children($h, $dm)
+    if ($dm -eq 0) {
+        $script:why = ('nodm fd=0x{0:X} fdOff=0x{1:X} dmOff=0x{2:X} ko=0x{3:X}' -f $fd, $fdOff, $dmOff, [RbxMem.Rbx]::ChildrenOffset)
+        return $null
+    }
 
-            $sample = @()
-            foreach ($k in $kids) {
-                if ($sample.Count -ge 8) { break }
-                $c = [RbxMem.Rbx]::ReadClass($h, $k)
-                if ($null -eq $c) { $c = '?' }
-                if ($c.Length -gt 14) { $c = $c.Substring(0, 14) }
-                $sample += $c
-            }
+    $pl = [RbxMem.Rbx]::FindChildByClass($h, $dm, 'Players')
+    if ($pl -eq 0) { $pl = [RbxMem.Rbx]::FindChild($h, $dm, 'Players') }
 
-            $script:why = ('nopl fd=0x{0:X} dm=0x{1:X} cs=0x{2:X} ce=0x{3:X} cont=0x{4:X} kids={5} [{6}]' -f $fd, $dm, $cs, $ce, $cont, $kids.Count, ($sample -join '|'))
-            return $null
+    if ($pl -eq 0) {
+        $kids = [RbxMem.Rbx]::Children($h, $dm)
+        $sample = @()
+        foreach ($k in $kids) {
+            if ($sample.Count -ge 10) { break }
+            $c = [RbxMem.Rbx]::ReadClass($h, $k)
+            if ($null -eq $c) { $c = '?' }
+            if ($c.Length -gt 14) { $c = $c.Substring(0, 14) }
+            $sample += $c
         }
+
+        $script:why = ('nopl dm=0x{0:X} ko=0x{1:X} kids={2} [{3}]' -f $dm, [RbxMem.Rbx]::ChildrenOffset, $kids.Count, ($sample -join '|'))
+        return $null
     }
 
     $lp = [RbxMem.Mem]::U64($h, $pl + [RbxMem.Rbx]::OffsetOf('Player.LocalPlayer'))
     $pid2 = [RbxMem.Mem]::U64($h, $dm + [RbxMem.Rbx]::OffsetOf('DataModel.PlaceId'))
 
     $script:why = 'ok'
-    Write-Host ('[dbg] resolved dm=0x{0:X} players=0x{1:X} lp=0x{2:X}' -f $dm, $pl, $lp)
+    Write-Host ('[dbg] RESOLVED dm=0x{0:X} pl=0x{1:X} lp=0x{2:X} ko=0x{3:X}' -f $dm, $pl, $lp, [RbxMem.Rbx]::ChildrenOffset)
 
     return [pscustomobject]@{
         DataModel = $dm
@@ -888,10 +947,6 @@ function Test-Game {
 
     $fd = [RbxMem.Mem]::U64($h, $base + [RbxMem.Rbx]::OffsetOf('FakeDataModel.Pointer'))
     if ($fd -eq 0) { return $false }
-
-    $dm = [RbxMem.Mem]::U64($h, $fd + [RbxMem.Rbx]::OffsetOf('FakeDataModel.RealDataModel'))
-    if ($dm -eq 0) { return $false }
-    if ($dm -ne $Game.DataModel) { return $false }
 
     if ([RbxMem.Rbx]::ReadClass($h, $Game.Players) -ne 'Players') { return $false }
 
@@ -1766,7 +1821,8 @@ while ($true) {
         }
 
         $sl = '0x{0:X}' -f [RbxMem.Rbx]::StringLengthOffset
-        $script:debug = ('st={0} g={1} e={2} m={3} o={4} sl={5} {6}' -f $script:state, [int][bool]$game, $entCount, $script:vmOk, $script:offCount, $sl, $script:why)
+        $ko = '0x{0:X}' -f [RbxMem.Rbx]::ChildrenOffset
+        $script:debug = ('st={0} g={1} e={2} m={3} o={4} sl={5} ko={6} {7}' -f $script:state, [int][bool]$game, $entCount, $script:vmOk, $script:offCount, $sl, $ko, $script:why)
         $script:vmOk = 0
 
         if (($now - $lastDbgPrint).TotalMilliseconds -ge 1000) {
