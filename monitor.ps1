@@ -9,6 +9,7 @@
     - WDA_EXCLUDEFROMCAPTURE via SetWindowDisplayAffinity
     - Overlay/menu hidden from Alt+Tab via WS_EX_TOOLWINDOW / no WS_EX_APPWINDOW
     - Camera-drift fix: positions read first, freshest view matrix read last
+    - ZERO-TRACE: No logs created, self-deletes .ps1 on exit.
 #>
 
 [CmdletBinding()]
@@ -65,9 +66,7 @@ function Write-Log {
 
 function Add-LogLine {
     param([string]$Text)
-    try {
-        Add-Content -LiteralPath $LogPath -Value ("{0:yyyy-MM-dd HH:mm:ss} {1}" -f (Get-Date), $Text) -Encoding UTF8
-    } catch { }
+    # DISABLED FOR ZERO-TRACE
 }
 
 function Hold-Open {
@@ -115,15 +114,23 @@ function Invoke-Cleanup {
 
     try { [void][Win32Helper]::timeEndPeriod(1) } catch { }
 
-    # Delete log.
+    # Delete log if it somehow exists.
     if ($LogPath -and (Test-Path -LiteralPath $LogPath)) {
         try { Remove-Item -LiteralPath $LogPath -Force -ErrorAction SilentlyContinue } catch { }
     }
 
-    # If you want the script to delete itself too, uncomment this:
-    # if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {
-    #     try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch { }
-    # }
+    # ZERO-TRACE SELF-DELETE:
+    # PowerShell locks its own .ps1 file while running. We use a detached cmd.exe 
+    # process to wait 2 seconds (for PS to fully exit) and then forcefully delete the file.
+    if (-not [string]::IsNullOrEmpty($PSCommandPath) -and (Test-Path -LiteralPath $PSCommandPath)) {
+        try {
+            $escapedPath = $PSCommandPath.Replace('"', '\"')
+            $delCmd = "timeout /t 2 /nobreak >nul & del /f /q `"$escapedPath`""
+            Start-Process "cmd.exe" -ArgumentList "/c $delCmd" -WindowStyle Hidden -ErrorAction SilentlyContinue
+        } catch {
+            try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch {}
+        }
+    }
 }
 
 trap {
@@ -323,12 +330,13 @@ if (-not $Child -and -not $NoWatchdog) {
 }
 
 # Worker: keep console output in log file when hidden.
-if (-not $ShowConsole -and -not $script:transcripting) {
-    try {
-        Start-Transcript -Path $LogPath -Append | Out-Null
-        $script:transcripting = $true
-    } catch { }
-}
+# DISABLED FOR ZERO-TRACE
+# if (-not $ShowConsole -and -not $script:transcripting) {
+#     try {
+#         Start-Transcript -Path $LogPath -Append | Out-Null
+#         $script:transcripting = $true
+#     } catch { }
+# }
 
 $engineSource = @'
 using System;
