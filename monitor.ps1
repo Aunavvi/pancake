@@ -1,6 +1,8 @@
 <#
-    monitor.ps1 - Roblox Monitoring Tool (Final Hardened Build)
+    monitor.ps1 - Roblox Monitoring Tool (Self-Healing & Diagnostic)
     - ZERO-TRACE: Self-deletes .ps1 on exit, no logs created.
+    - SELF-HEALING: Auto-disables health check if offset shifts and hides everyone.
+    - DIAGNOSTIC: Prints exact failure points to console if run with -ShowConsole.
     - TELEPORT SAFE: Validates FakeDataModel pointer to survive server resets.
     - AUTO-RECOVERY: Re-anchors overlay if it detaches during loading screens.
     - R15 SUPPORT: Torso fallbacks, 50/50 box centering, 5.5 world height.
@@ -32,7 +34,7 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
 # ==============================================================================
 # 1. MUTEX & ZOMBIE PREVENTION
 # ==============================================================================
-$script:appMutex = New-Object System.Threading.Mutex($false, "Global\RobloxMonitorZeroTrace_Mutex_v3")
+$script:appMutex = New-Object System.Threading.Mutex($false, "Global\RobloxMonitorZeroTrace_Mutex_v4")
 if (-not $script:appMutex.WaitOne(0)) {
     Write-Host "[!] Monitor is already running. Close the old one first." -ForegroundColor Yellow
     exit 0
@@ -314,6 +316,10 @@ function Rebuild-PlayerCache {
     $h=$Connection.Handle; $list=New-Object System.Collections.Generic.List[object]; $count=0; $localPrim=[uint64]0
     $miOff=[RbxMem.Rbx]::OffsetOf('Player.ModelInstance'); $bpOff=[RbxMem.Rbx]::OffsetOf('BasePart.Primitive')
     $healthOff=$script:healthOffset; $maxOff=$script:maxHealthOffset
+    
+    $totalPlayersChecked = 0
+    $playersPassedHealth = 0
+
     foreach ($ch in [RbxMem.Rbx]::Children($h,$Game.Players)) {
         if ([RbxMem.Rbx]::ReadClass($h,$ch) -ne 'Player') { continue }
         $count++; $name=[RbxMem.Rbx]::ReadName($h,$ch); if ([string]::IsNullOrEmpty($name)) { $name="Player" }
@@ -332,17 +338,30 @@ function Rebuild-PlayerCache {
         if ($rp -eq 0) { $rp = $fallbackRp }
         if ($rp -eq 0) { continue }
         $prim=[RbxMem.Mem]::U64($h,$rp+$bpOff); if ($prim -eq 0) { continue }
+        
+        $totalPlayersChecked++
+        
         $hasHealth=$false; $health=0.0; $maxHealth=100.0
         if ($healthOff -ne 0) {
             if ($hum -eq 0) { continue }
-            $health=[RbxMem.Mem]::Float($h,$hum+$healthOff); if ([float]::IsNaN($health) -or $health -le 0) { continue }
+            $health=[RbxMem.Mem]::Float($h,$hum+$healthOff); 
+            if ([float]::IsNaN($health) -or $health -le 0) { continue } # Skips dead players
             if ($maxOff -ne 0) { $maxHealth=[RbxMem.Mem]::Float($h,$hum+$maxOff) }
             if ([float]::IsNaN($maxHealth) -or $maxHealth -le 0) { $maxHealth=100.0 }
             if ($health -gt $maxHealth) { $maxHealth=$health }
             $hasHealth=$true
         }
+        
+        $playersPassedHealth++
         $list.Add([pscustomobject]@{ Name=$name; Prim=$prim; HasHealth=$hasHealth; Health=$health; MaxHealth=$maxHealth })
     }
+
+    # SELF-HEALING: If we checked players but the health check hid ALL of them, the offset is broken. Disable it.
+    if ($totalPlayersChecked -gt 2 -and $playersPassedHealth -eq 0 -and $script:healthOffset -ne 0) {
+        Write-Host "[!] Health offset shifted and is hiding everyone. Auto-disabling health check to restore ESP." -ForegroundColor Yellow
+        $script:healthOffset = 0
+    }
+
     return @{ Entities=$list; Count=$count; LocalPrim=$localPrim }
 }
 
@@ -523,9 +542,12 @@ function Update-Overlay {
 
     $script:overlayControl.ClearItems()
     $worldHeight=5.5; $rootTopFraction=0.50; $rootBottomFraction=0.50
+    
+    $projectedCount = 0
 
     foreach ($item in $items) {
         $ent=$item.Ent; $rootPos=$item.Pos; $rootSp=[RbxMem.Rbx]::Project($vm,$rootPos,$sw,$sh); if ($null -eq $rootSp) { continue }
+        $projectedCount++
         $wDepth=[single]$rootSp[2]; if ([float]::IsNaN($wDepth) -or $wDepth -lt 1.0) { $wDepth=1.0 }; $distance=$wDepth
         if ($localPos) {
             $dx=$rootPos[0]-$localPos[0]; $dy=$rootPos[1]-$localPos[1]; $dz=$rootPos[2]-$localPos[2]
@@ -551,6 +573,12 @@ function Update-Overlay {
         }
         $script:overlayControl.AddItem($esp)
     }
+    
+    # DIAGNOSTIC: If we have 3D positions but 0 2D projections, the View Matrix offset is broken.
+    if ($items.Count -gt 0 -and $projectedCount -eq 0) {
+        Write-Host "[!] View Matrix failed to project any players. VisualEngine.ViewMatrix offset is likely broken." -ForegroundColor Red
+    }
+
     $script:overlayControl.InvalidateVisual()
 }
 
