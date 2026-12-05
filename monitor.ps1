@@ -10,6 +10,7 @@
     - Overlay/menu hidden from Alt+Tab via WS_EX_TOOLWINDOW / no WS_EX_APPWINDOW
     - Camera-drift fix: positions read first, freshest view matrix read last
     - ZERO-TRACE: No logs created, self-deletes .ps1 on exit.
+    - R15 SUPPORT: Fixed box scaling, root part fallbacks, and strict health offsets.
 #>
 
 [CmdletBinding()]
@@ -697,26 +698,21 @@ function Get-OffsetByKeyRegex {
 }
 
 function Resolve-HealthOffsets {
-    # Current health
+    # Current health - strictly target Humanoid to avoid R15 UI dummy health values
     $script:healthOffset = Get-ExactOffset @(
         'Humanoid.Health',
-        'Humanoid.CurrentHealth',
-        'Humanoid.HealthValue',
-        'Character.Health',
-        'Health'
+        'Humanoid.CurrentHealth'
     )
 
     if ($script:healthOffset -eq 0) {
         $script:healthOffset = Get-OffsetByKeyRegex @(
-            'Humanoid.*Health',
-            'Character.*Health',
-            'CurrentHealth',
-            'HealthValue',
-            '^Health$'
+            '^Humanoid\.Health$',
+            '^Humanoid\.CurrentHealth$',
+            'Humanoid.*Health'
         ) @(
             'Max',
             'Maximum',
-            'MaxHealth',
+            'Display',
             'HealthMax',
             'Distance'
         )
@@ -902,14 +898,17 @@ function Rebuild-PlayerCache {
         if ($mi -eq 0) { continue }
 
         $rp = 0
+        $fallbackRp = 0
         $hum = 0
 
         foreach ($part in [RbxMem.Rbx]::Children($h, $mi)) {
-            if ($rp -eq 0) {
-                $partName = [RbxMem.Rbx]::ReadName($h, $part)
-                if ($partName -eq 'HumanoidRootPart') {
-                    $rp = $part
-                }
+            $partName = [RbxMem.Rbx]::ReadName($h, $part)
+            
+            # R15 Fix: Look for HumanoidRootPart, but keep fallbacks for LowerTorso/UpperTorso/Torso
+            if ($partName -eq 'HumanoidRootPart') {
+                $rp = $part
+            } elseif ($fallbackRp -eq 0 -and ($partName -eq 'LowerTorso' -or $partName -eq 'UpperTorso' -or $partName -eq 'Torso')) {
+                $fallbackRp = $part
             }
 
             if ($healthOff -ne 0 -and $hum -eq 0) {
@@ -918,12 +917,11 @@ function Rebuild-PlayerCache {
                     $hum = $part
                 }
             }
-
-            if ($rp -ne 0 -and ($healthOff -eq 0 -or $hum -ne 0)) {
-                break
-            }
         }
 
+        # Use fallback if HumanoidRootPart wasn't found
+        if ($rp -eq 0) { $rp = $fallbackRp }
+        
         if ($rp -eq 0) { continue }
 
         $prim = [RbxMem.Mem]::U64($h, $rp + $bpOff)
@@ -1548,13 +1546,12 @@ function Update-Overlay {
 
     $active = @{}
 
-    # Tuning. If boxes feel too tall/short, adjust this.
-    $worldHeight = 5.0
+    # R15 TUNING: R15 models are slightly taller and their HumanoidRootPart is perfectly centered.
+    $worldHeight = 5.5
 
-    # HumanoidRootPart is usually around hips/waist.
-    # More of the box should be below the root than above it.
-    $rootTopFraction = 0.42
-    $rootBottomFraction = 0.58
+    # R15 Fix: 0.50 / 0.50 centers the box perfectly on the R15 hips/root part.
+    $rootTopFraction = 0.50
+    $rootBottomFraction = 0.50
 
     foreach ($item in $items) {
         $ent = $item.Ent
