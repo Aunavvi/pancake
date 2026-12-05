@@ -9,12 +9,14 @@
     - WDA_EXCLUDEFROMCAPTURE via SetWindowDisplayAffinity
     - Overlay/menu hidden from Alt+Tab via WS_EX_TOOLWINDOW / no WS_EX_APPWINDOW
     - Camera-drift fix: positions read first, freshest view matrix read last
+    - Teleport fix: pointer chain + PlaceId revalidated every cycle, empty
+      results force a full re-resolve, health filter can no longer empty the list
     - ZERO-TRACE:
         * no log file, no transcript
         * script executes from memory (no .ps1 on disk)
-        * host exe runs as a hidden copy in a legitimate Microsoft folder
+        * host exe runs as a uniquely named hidden copy in a Microsoft folder
         * URL never appears in the process command line (env var indirection)
-        * event log channels disabled + wiped for the session (needs admin)
+        * event log channels disabled for the session, wiped + restored on exit
         * prefetch + DNS scrubbed on a timer WHILE running, not just on exit
         * RunMRU + MuiCache scrubbed, delayed helper deletes the copy
 #>
@@ -72,7 +74,7 @@ $script:isAdmin = $false
 $script:cleaned = $false
 $script:winTitle = ''
 $script:disabledChannels = New-Object System.Collections.Generic.List[string]
-$script:ownPath = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\PowerShell\powershell.exe'
+$script:ownDir = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\PowerShell'
 
 function Write-Log {
     param([string]$Text, [string]$Colour = 'Gray')
@@ -113,7 +115,11 @@ function Test-IsOwnCopy {
     param([string]$Path)
 
     if (-not $Path) { return $false }
-    return ($Path -ieq $script:ownPath)
+
+    $dir = Split-Path $Path -Parent
+    $leaf = Split-Path $Path -Leaf
+
+    return (($dir -ieq $script:ownDir) -and ($leaf -match '^p\d+\.exe$'))
 }
 
 function Hide-SelfExe {
@@ -129,14 +135,22 @@ function Hide-SelfExe {
 function Disable-LogChannels {
     if (-not $script:isAdmin) { return }
 
-    foreach ($c in @('Windows PowerShell', 'Microsoft-Windows-PowerShell/Operational')) {
-        $was = Get-ChannelState $c
-        if ($was -eq $true) {
-            try {
-                & wevtutil sl $c /e:false 2>$null | Out-Null
-                $script:disabledChannels.Add($c)
-            } catch { }
-        }
+    # Classic channel: wevtutil sl is rejected on some builds, so write the
+    # channel config directly. The clear-at-exit covers it either way.
+    try { & wevtutil sl 'Windows PowerShell' /e:false 2>$null | Out-Null } catch { }
+
+    try {
+        & reg add 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Channels\Windows PowerShell' /v Enabled /t REG_DWORD /d 0 /f 2>$null | Out-Null
+    } catch { }
+
+    $script:disabledChannels.Add('Windows PowerShell')
+
+    $was = Get-ChannelState 'Microsoft-Windows-PowerShell/Operational'
+    if ($was -eq $true) {
+        try {
+            & wevtutil sl 'Microsoft-Windows-PowerShell/Operational' /e:false 2>$null | Out-Null
+            $script:disabledChannels.Add('Microsoft-Windows-PowerShell/Operational')
+        } catch { }
     }
 }
 
@@ -181,7 +195,7 @@ function Clear-MuiCache {
         $props = Get-ItemProperty -Path $key -ErrorAction Stop
 
         foreach ($p in $props.PSObject.Properties) {
-            if ($p.Name -match 'powershell\.exe|cmd\.exe') {
+            if ($p.Name -match 'powershell\.exe|cmd\.exe|\\p\d+\.exe') {
                 Remove-ItemProperty -Path $key -Name $p.Name -ErrorAction SilentlyContinue
             }
         }
@@ -195,10 +209,10 @@ function Clear-Prefetch {
         $dir = Join-Path $env:SystemRoot 'Prefetch'
         if (-not (Test-Path -LiteralPath $dir)) { return }
 
-        foreach ($pat in @('POWERSHELL.EXE-*.pf', 'CSC.EXE-*.pf')) {
-            Get-ChildItem -LiteralPath $dir -Filter $pat -Force -ErrorAction SilentlyContinue | ForEach-Object {
-                try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch { }
-            }
+        Get-ChildItem -LiteralPath $dir -Filter '*.pf' -Force -ErrorAction SilentlyContinue | Where-Object {
+            ($_.Name -match '^P\d+\.EXE-') -or ($_.Name -like 'POWERSHELL.EXE-*') -or ($_.Name -like 'CSC.EXE-*')
+        } | ForEach-Object {
+            try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch { }
         }
     } catch { }
 }
@@ -233,13 +247,15 @@ function Start-DelayedCleanup {
         $parts.Add(('del /f /q /a "{0}"' -f $PSCommandPath))
     }
 
-    if ($script:isAdmin) {
-        # Wipe only the channels this run silenced, then restore both. Restoring
-        # unconditionally also heals a channel left disabled by a killed run.
-        foreach ($c in $script:disabledChannels) {
-            $parts.Add(('wevtutil cl "{0}"' -f $c))
-        }
+    # Sweep copies left behind by killed runs.
+    $parts.Add(('del /f /q /a "{0}\p*.exe" 2>nul' -f $script:ownDir))
 
+    if ($script:isAdmin) {
+        # Wipe both channels, then restore them. Restoring unconditionally also
+        # heals a channel left disabled by a killed run.
+        $parts.Add('wevtutil cl "Windows PowerShell"')
+        $parts.Add('wevtutil cl "Microsoft-Windows-PowerShell/Operational"')
+        $parts.Add('reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Channels\Windows PowerShell" /v Enabled /t REG_DWORD /d 1 /f >nul')
         $parts.Add('wevtutil sl "Windows PowerShell" /e:true')
         $parts.Add('wevtutil sl "Microsoft-Windows-PowerShell/Operational" /e:true')
     }
@@ -1007,12 +1023,19 @@ function Resolve-Game {
     param($Connection)
 
     $h = $Connection.Handle
+    $base = [uint64]$Connection.BaseAddress
 
-    $fd = [RbxMem.Mem]::U64($h, [uint64]$Connection.BaseAddress + [RbxMem.Rbx]::OffsetOf('FakeDataModel.Pointer'))
+    $fd = [RbxMem.Mem]::U64($h, $base + [RbxMem.Rbx]::OffsetOf('FakeDataModel.Pointer'))
     if ($fd -eq 0) { return $null }
 
     $dm = [RbxMem.Mem]::U64($h, $fd + [RbxMem.Rbx]::OffsetOf('FakeDataModel.RealDataModel'))
-    if ($dm -eq 0 -or [RbxMem.Rbx]::ReadClass($h, $dm) -ne 'DataModel') { return $null }
+    if ($dm -eq 0) { return $null }
+
+    # Class read can miss while the tree is being rebuilt; give it a second try.
+    if ([RbxMem.Rbx]::ReadClass($h, $dm) -ne 'DataModel') {
+        Start-Sleep -Milliseconds 2
+        if ([RbxMem.Rbx]::ReadClass($h, $dm) -ne 'DataModel') { return $null }
+    }
 
     $pl = [RbxMem.Rbx]::FindChildByClass($h, $dm, 'Players')
     if ($pl -eq 0) { return $null }
@@ -1035,11 +1058,25 @@ function Test-Game {
     if (-not $Game -or $Game.Players -eq 0) { return $false }
 
     $h = $Connection.Handle
+    $base = [uint64]$Connection.BaseAddress
+
+    # Walk the chain fresh every cycle. A teleport swaps the DataModel out and
+    # leaves every cached pointer dangling, so comparing is what detects it.
+    $fd = [RbxMem.Mem]::U64($h, $base + [RbxMem.Rbx]::OffsetOf('FakeDataModel.Pointer'))
+    if ($fd -eq 0) { return $false }
+
+    $dm = [RbxMem.Mem]::U64($h, $fd + [RbxMem.Rbx]::OffsetOf('FakeDataModel.RealDataModel'))
+    if ($dm -eq 0) { return $false }
+    if ($dm -ne $Game.DataModel) { return $false }
 
     if ([RbxMem.Rbx]::ReadClass($h, $Game.Players) -ne 'Players') { return $false }
 
+    # PlaceId changes on teleport even if the DataModel is recycled.
+    $place = [RbxMem.Mem]::U64($h, $dm + [RbxMem.Rbx]::OffsetOf('DataModel.PlaceId'))
+    if ($place -ne $Game.PlaceId) { return $false }
+
     $lp = [RbxMem.Mem]::U64($h, $Game.Players + [RbxMem.Rbx]::OffsetOf('Player.LocalPlayer'))
-    if ($lp -eq 0 -or [RbxMem.Rbx]::ReadClass($h, $lp) -ne 'Player') { return $false }
+    if ($lp -eq 0) { return $false }
 
     $Game.LocalPlayer = $lp
     $Game.LocalName = [RbxMem.Rbx]::ReadName($h, $lp)
@@ -1048,12 +1085,13 @@ function Test-Game {
 }
 
 function Rebuild-PlayerCache {
-    param($Connection, $Game)
+    param($Connection, $Game, [Switch]$IgnoreHealth)
 
     $h = $Connection.Handle
 
     $list = New-Object System.Collections.Generic.List[object]
     $count = 0
+    $skipped = 0
     $localPrim = [uint64]0
 
     $miOff = [RbxMem.Rbx]::OffsetOf('Player.ModelInstance')
@@ -1100,14 +1138,14 @@ function Rebuild-PlayerCache {
                 }
             }
 
-            if ($healthOff -ne 0 -and $hum -eq 0) {
+            if ($healthOff -ne 0 -and -not $IgnoreHealth -and $hum -eq 0) {
                 $partClass = [RbxMem.Rbx]::ReadClass($h, $part)
                 if ($partClass -eq 'Humanoid') {
                     $hum = $part
                 }
             }
 
-            if ($rp -ne 0 -and ($healthOff -eq 0 -or $hum -ne 0)) {
+            if ($rp -ne 0 -and ($healthOff -eq 0 -or $IgnoreHealth -or $hum -ne 0)) {
                 break
             }
         }
@@ -1121,17 +1159,14 @@ function Rebuild-PlayerCache {
         $health = 0.0
         $maxHealth = 100.0
 
-        # Built-in health check.
-        if ($healthOff -ne 0) {
-            if ($hum -eq 0) {
-                # No Humanoid means not alive / not loaded.
-                continue
-            }
-
+        # Health is advisory. A missing Humanoid must not hide the player,
+        # otherwise a broken class read wipes the whole list.
+        if ($healthOff -ne 0 -and -not $IgnoreHealth -and $hum -ne 0) {
             $health = [RbxMem.Mem]::Float($h, $hum + $healthOff)
 
-            if ([float]::IsNaN($health) -or $health -le 0) {
+            if (-not [float]::IsNaN($health) -and $health -le 0) {
                 # Dead player: remove from overlay.
+                $skipped++
                 continue
             }
 
@@ -1147,7 +1182,9 @@ function Rebuild-PlayerCache {
                 $maxHealth = $health
             }
 
-            $hasHealth = $true
+            if (-not [float]::IsNaN($health)) {
+                $hasHealth = $true
+            }
         }
 
         $list.Add([pscustomobject]@{
@@ -1162,6 +1199,7 @@ function Rebuild-PlayerCache {
     return @{
         Entities = $list
         Count = $count
+        Skipped = $skipped
         LocalPrim = $localPrim
     }
 }
@@ -1671,7 +1709,7 @@ function Update-Overlay {
     $vmAddr = 0
     if ($veOff -gt 0) {
         $ve = [RbxMem.Mem]::U64($h, [uint64]$Connection.BaseAddress + $veOff)
-        if ($ve -gt 0) {
+        if ($ve -gt 0x10000 -and $ve -lt 0x7FFFFFFFFFFF) {
             $vmAddr = $ve + $vmOff
         }
     }
@@ -1715,28 +1753,30 @@ function Update-Overlay {
         return
     }
 
-    # Read matrix twice and use the second/freshest read.
-    $vm = [RbxMem.Rbx]::ReadMatrix($h, $vmAddr)
-    if ($null -eq $vm) { return }
-
-    $vm2 = [RbxMem.Rbx]::ReadMatrix($h, $vmAddr)
-    if ($null -ne $vm2) { $vm = $vm2 }
-
-    # Vertical projection scale from the view/projection matrix.
+    # Read the matrix until one passes a sanity check. The VisualEngine is
+    # rebuilt on teleport, so a single bad read is normal and recoverable.
+    $vm = $null
     $projY = 0.0
-    try {
-        $projY = [math]::Sqrt(
-            ($vm[4] * $vm[4]) +
-            ($vm[5] * $vm[5]) +
-            ($vm[6] * $vm[6])
-        )
-    } catch {
-        $projY = 0.0
+
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        $cand = [RbxMem.Rbx]::ReadMatrix($h, $vmAddr)
+        if ($null -eq $cand) { continue }
+
+        $p = 0.0
+        try {
+            $p = [math]::Sqrt(($cand[4] * $cand[4]) + ($cand[5] * $cand[5]) + ($cand[6] * $cand[6]))
+        } catch {
+            $p = 0.0
+        }
+
+        if (-not [float]::IsNaN($p) -and $p -ge 0.05 -and $p -le 50.0) {
+            $vm = $cand
+            $projY = $p
+            break
+        }
     }
 
-    if ([float]::IsNaN($projY) -or $projY -lt 0.05 -or $projY -gt 50.0) {
-        $projY = 0.0
-    }
+    if ($null -eq $vm) { return }
 
     $active = @{}
 
@@ -1950,6 +1990,10 @@ $slowPollMs = 100
 # Interval for the live trace scrub while the session is running.
 $stealthTickMs = 15000
 
+# Consecutive empty rebuilds before forcing a full re-resolve.
+$emptyStreak = 0
+$emptyLimit = 25
+
 $stealthState = if ($NoStealth) { 'off' } elseif ($script:isAdmin) { 'full' } else { 'user-only' }
 Write-Log ("[*] watching {0} (hold ] {1}ms to exit | INSERT for GUI | stealth: {2})" -f $ProcessName, $ExitHoldMs, $stealthState) 'Cyan'
 
@@ -2058,6 +2102,7 @@ while ($true) {
                     $game = $null
                     $cache = $null
                     $gameAnnounced = $false
+                    $emptyStreak = 0
 
                     $connection = Connect-Roblox -Process $process
 
@@ -2079,7 +2124,26 @@ while ($true) {
                     }
 
                     $cache = Rebuild-PlayerCache -Connection $connection -Game $game
+
+                    # Health filtering must never be able to blank the overlay.
+                    if ($cache.Entities.Count -eq 0 -and $cache.Skipped -gt 0) {
+                        $cache = Rebuild-PlayerCache -Connection $connection -Game $game -IgnoreHealth
+                    }
+
                     $playerCount = $cache.Count
+
+                    if ($cache.Entities.Count -eq 0) {
+                        $emptyStreak++
+
+                        # Still empty after ~2.5s: the pointers are probably stale.
+                        if ($emptyStreak -ge $emptyLimit) {
+                            $emptyStreak = 0
+                            $game = $null
+                            $cache = $null
+                        }
+                    } else {
+                        $emptyStreak = 0
+                    }
                 }
 
                 if (-not $NoOverlay -and $script:overlayInitialized -and $script:window) {
@@ -2096,6 +2160,7 @@ while ($true) {
                 $game = $null
                 $cache = $null
                 $gameAnnounced = $false
+                $emptyStreak = 0
             }
         }
 
